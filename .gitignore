@@ -1,0 +1,14 @@
+.gradle/
+build/
+*/build/
+.cxx/
+*/.cxx/
+local.properties
+.idea/
+*.iml
+*.aar
+*.apk
+*.aab
+*.temp-stream-*
+.DS_Store
+Thumbs.db
