@@ -20,9 +20,27 @@ import android.hardware.usb.UsbRequest
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+internal interface UsbAioRequest {
+    var clientData: Any?
+    fun initialize(): Boolean
+    fun queue(buffer: ByteBuffer): Boolean
+    fun cancel(): Boolean
+    fun close()
+}
+
+internal interface UsbBackend {
+    fun bulkTransferCtrlOut(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun bulkTransferCtrlIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun bulkTransferIqIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun createIqRequest(): UsbAioRequest
+    fun requestWait(timeoutMs: Long): Any?
+    fun releaseAndClose()
+}
 
 /**
  * Minimal framed control RPC channel abstraction implemented by [KtosUsb2Transport].
@@ -45,23 +63,27 @@ interface KtosUsb2RpcChannel {
  * endpoint addresses, because composite gadgets dynamically reassign bEndpointAddress).
  */
 class KtosUsb2Transport private constructor(
-    val device: UsbDevice,
-    private val connection: UsbDeviceConnection,
-    private val usbInterface: UsbInterface,
-    private val epCtrlIn: UsbEndpoint,
-    private val epCtrlOut: UsbEndpoint,
-    private val epIqIn: UsbEndpoint
+    private val usbDevice: UsbDevice?,
+    private val backend: UsbBackend,
+    val endpointInfo: KtosEndpointInfo
 ) : Closeable, KtosUsb2RpcChannel {
 
-    val endpointInfo: KtosEndpointInfo = KtosEndpointInfo(
-        interfaceNumber = usbInterface.id,
-        ctrlInAddress = epCtrlIn.address,
-        ctrlOutAddress = epCtrlOut.address,
-        iqInAddress = epIqIn.address
-    )
+    internal constructor(
+        backend: UsbBackend,
+        endpointInfo: KtosEndpointInfo = KtosEndpointInfo(0, 0x81, 0x02, 0x83)
+    ) : this(null, backend, endpointInfo)
+
+    val device: UsbDevice
+        get() = usbDevice ?: error("No Android UsbDevice attached to test transport")
 
     private val closed = AtomicBoolean(false)
     private val ctrlLock = Any()
+    private val ep3Lock = Any()
+    private val connStateLock = Object()
+    private var closing = false
+    private var activeOps = 0
+    private var nativeCloseClaimed = false
+    private var nativeCloseCompleted = false
     private val seqGen = AtomicInteger(0)
     private val ctrlRxBuf = ByteArray(KtosUsb2Protocol.CTRL_HDR_BYTES + KtosUsb2Protocol.CTRL_MAX_PAYLOAD + 1024)
     private val ctrlChunkBuf = ByteArray(KtosUsb2Protocol.EP1_IN_CHUNK_BYTES)
@@ -76,6 +98,39 @@ class KtosUsb2Transport private constructor(
 
     override val isOpen: Boolean get() = !closed.get()
 
+    private fun tryAcquireConnection(): Boolean {
+        synchronized(connStateLock) {
+            if (closing || closed.get()) return false
+            activeOps++
+            return true
+        }
+    }
+
+    private fun releaseConnection() {
+        var doNativeClose = false
+        synchronized(connStateLock) {
+            activeOps--
+            if (activeOps == 0 && closing && !nativeCloseClaimed) {
+                nativeCloseClaimed = true
+                doNativeClose = true
+            }
+        }
+        if (doNativeClose) {
+            finishNativeClose()
+        }
+    }
+
+    private fun finishNativeClose() {
+        try {
+            backend.releaseAndClose()
+        } finally {
+            synchronized(connStateLock) {
+                nativeCloseCompleted = true
+                connStateLock.notifyAll()
+            }
+        }
+    }
+
     /**
      * Execute one synchronous framed control RPC over EP2 OUT / EP1 IN.
      * Thread-safe; serialized against keepalive and concurrent MCP calls.
@@ -85,21 +140,25 @@ class KtosUsb2Transport private constructor(
         payload: ByteArray?,
         timeoutMs: Int
     ): KtosUsb2Protocol.CtrlReply {
-        if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-        synchronized(ctrlLock) {
-            if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-            val seq = seqGen.incrementAndGet()
-            val frame = KtosUsb2Protocol.encodeCtrlFrame(opcode, seq, payload)
-            writeEp2Chunked(frame, timeoutMs)
-            val totalRead = readEp1Framed(timeoutMs)
-            val reply = KtosUsb2Protocol.decodeCtrlReply(ctrlRxBuf, totalRead)
-            if (reply.opcode != opcode || reply.seq != seq) {
-                throw KtosProtocolException(
-                    "Reply mismatch: expected op=0x${opcode.toString(16)} seq=$seq, " +
-                        "got op=0x${reply.opcode.toString(16)} seq=${reply.seq}"
-                )
+        if (!tryAcquireConnection()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+        try {
+            synchronized(ctrlLock) {
+                if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+                val seq = seqGen.incrementAndGet()
+                val frame = KtosUsb2Protocol.encodeCtrlFrame(opcode, seq, payload)
+                writeEp2Chunked(frame, timeoutMs)
+                val totalRead = readEp1Framed(timeoutMs)
+                val reply = KtosUsb2Protocol.decodeCtrlReply(ctrlRxBuf, totalRead)
+                if (reply.opcode != opcode || reply.seq != seq) {
+                    throw KtosProtocolException(
+                        "Reply mismatch: expected op=0x${opcode.toString(16)} seq=$seq, " +
+                            "got op=0x${reply.opcode.toString(16)} seq=${reply.seq}"
+                    )
+                }
+                return reply
             }
-            return reply
+        } finally {
+            releaseConnection()
         }
     }
 
@@ -109,7 +168,7 @@ class KtosUsb2Transport private constructor(
         var offset = 0
         while (offset < data.size) {
             val len = minOf(KtosUsb2Protocol.EP2_OUT_CHUNK_BYTES, data.size - offset)
-            val n = connection.bulkTransfer(epCtrlOut, data, offset, len, timeoutMs)
+            val n = backend.bulkTransferCtrlOut(data, offset, len, timeoutMs)
             if (n < 0) {
                 throw KtosException(
                     KtosUsb2Protocol.ERR_EIO,
@@ -130,7 +189,7 @@ class KtosUsb2Transport private constructor(
         var lastTransferLen = -1
 
         while (have < want) {
-            val n = connection.bulkTransfer(epCtrlIn, ctrlChunkBuf, 0, ctrlChunkBuf.size, timeoutMs)
+            val n = backend.bulkTransferCtrlIn(ctrlChunkBuf, 0, ctrlChunkBuf.size, timeoutMs)
             if (n < 0) {
                 throw KtosException(
                     KtosUsb2Protocol.ERR_ETIMEDOUT,
@@ -173,7 +232,7 @@ class KtosUsb2Transport private constructor(
         if (want > 0 && (want % KtosUsb2Protocol.EP1_IN_CHUNK_BYTES) == 0 &&
             lastTransferLen == KtosUsb2Protocol.EP1_IN_CHUNK_BYTES
         ) {
-            connection.bulkTransfer(epCtrlIn, ctrlChunkBuf, 0, 512, 40)
+            backend.bulkTransferCtrlIn(ctrlChunkBuf, 0, 512, 40)
         }
         return have
     }
@@ -183,10 +242,20 @@ class KtosUsb2Transport private constructor(
      */
     fun drainIqPipe(maxPasses: Int = 8, timeoutMs: Int = 50) {
         if (closed.get()) return
-        val tmp = ByteArray(KtosUsb2Protocol.IQ_AIO_BUF_BYTES)
-        repeat(maxPasses) {
-            val n = connection.bulkTransfer(epIqIn, tmp, 0, tmp.size, timeoutMs)
-            if (n <= 0) return
+        synchronized(ep3Lock) {
+            if (closed.get()) return
+            if (iqThread?.isAlive == true || screenThread?.isAlive == true) return
+            if (!tryAcquireConnection()) return
+            try {
+                val tmp = ByteArray(KtosUsb2Protocol.IQ_AIO_BUF_BYTES)
+                repeat(maxPasses) {
+                    if (closed.get()) return
+                    val n = backend.bulkTransferIqIn(tmp, 0, tmp.size, timeoutMs)
+                    if (n <= 0) return
+                }
+            } finally {
+                releaseConnection()
+            }
         }
     }
 
@@ -198,28 +267,45 @@ class KtosUsb2Transport private constructor(
         onFrame: (KtosIqFrame) -> Unit,
         onError: (Throwable) -> Unit = {}
     ) {
-        stopScreenReader()
-        stopIqReader()
-        iqStopFlag.set(false)
-        val t = Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            runIqAioLoop(onFrame, onError)
-        }, "ktos-usb2-iq-rx")
-        iqThread = t
-        t.start()
+        synchronized(ep3Lock) {
+            if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
+            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
+            if (iqThread?.isAlive == true || screenThread?.isAlive == true) {
+                throw KtosException(KtosUsb2Protocol.ERR_EBUSY, "Previous EP3 reader thread did not stop")
+            }
+            if (!tryAcquireConnection()) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            }
+            iqStopFlag.set(false)
+            val t = Thread({
+                try {
+                    try {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    } catch (_: Throwable) {
+                    }
+                    runIqAioLoop(onFrame, onError)
+                } finally {
+                    releaseConnection()
+                }
+            }, "ktos-usb2-iq-rx").apply { isDaemon = true }
+            iqThread = t
+            try {
+                t.start()
+            } catch (e: Throwable) {
+                iqThread = null
+                releaseConnection()
+                throw e
+            }
+        }
     }
 
     fun stopIqReader() {
         iqStopFlag.set(true)
-        val t = iqThread
-        if (t != null && t !== Thread.currentThread()) {
-            try {
-                t.join(1500)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+        if (Thread.currentThread() === iqThread) return
+        synchronized(ep3Lock) {
+            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
         }
-        iqThread = null
     }
 
     /**
@@ -233,39 +319,99 @@ class KtosUsb2Transport private constructor(
         onDroppedChunk: () -> Unit = {},
         onNeedKeyframe: () -> Unit = {}
     ) {
-        stopIqReader()
-        stopScreenReader()
-        screenStopFlag.set(false)
-        val t = Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
-            runScreenAioLoop(onFrame, onError, onDroppedChunk, onNeedKeyframe)
-        }, "ktos-usb2-screen-rx")
-        screenThread = t
-        t.start()
+        synchronized(ep3Lock) {
+            if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
+            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
+            if (iqThread?.isAlive == true || screenThread?.isAlive == true) {
+                throw KtosException(KtosUsb2Protocol.ERR_EBUSY, "Previous EP3 reader thread did not stop")
+            }
+            if (!tryAcquireConnection()) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            }
+            screenStopFlag.set(false)
+            val t = Thread({
+                try {
+                    try {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                    } catch (_: Throwable) {
+                    }
+                    runScreenAioLoop(onFrame, onError, onDroppedChunk, onNeedKeyframe)
+                } finally {
+                    releaseConnection()
+                }
+            }, "ktos-usb2-screen-rx").apply { isDaemon = true }
+            screenThread = t
+            try {
+                t.start()
+            } catch (e: Throwable) {
+                screenThread = null
+                releaseConnection()
+                throw e
+            }
+        }
     }
 
     fun stopScreenReader() {
         screenStopFlag.set(true)
-        val t = screenThread
-        if (t != null && t !== Thread.currentThread()) {
-            try {
-                t.join(1500)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+        if (Thread.currentThread() === screenThread) return
+        synchronized(ep3Lock) {
+            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
         }
-        screenThread = null
+    }
+
+    private fun stopIqReaderLocked(timeoutMs: Long) {
+        iqStopFlag.set(true)
+        val t = iqThread ?: return
+        if (t === Thread.currentThread()) return
+        joinUninterruptibly(t, timeoutMs)
+        if (!t.isAlive) {
+            iqThread = null
+        }
+    }
+
+    private fun stopScreenReaderLocked(timeoutMs: Long) {
+        screenStopFlag.set(true)
+        val t = screenThread ?: return
+        if (t === Thread.currentThread()) return
+        joinUninterruptibly(t, timeoutMs)
+        if (!t.isAlive) {
+            screenThread = null
+        }
+    }
+
+    private fun joinUninterruptibly(t: Thread, timeoutMs: Long) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var interrupted = false
+        try {
+            while (t.isAlive) {
+                val remNs = deadline - System.nanoTime()
+                if (remNs <= 0L) break
+                val remMs = (remNs / 1_000_000L).coerceAtLeast(1L)
+                try {
+                    t.join(remMs)
+                } catch (_: InterruptedException) {
+                    // Don't bail early on keepaliveExec.shutdownNow() — leaving a live AIO thread
+                    // orphaned underneath connection.close() turns straight into a libusbhost UAF.
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 
     private fun runIqAioLoop(
         onFrame: (KtosIqFrame) -> Unit,
         onError: (Throwable) -> Unit
     ) {
+        if (iqStopFlag.get() || closed.get()) return
         val qd = IQ_QUEUE_DEPTH
-        val reqs = Array(qd) { UsbRequest() }
+        val reqs = Array(qd) { backend.createIqRequest() }
         val bufs = Array(qd) {
             ByteBuffer.allocateDirect(KtosUsb2Protocol.IQ_AIO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         }
+        val initialized = BooleanArray(qd)
         val inflight = BooleanArray(qd)
         val decodedBuf = ShortArray(KtosUsb2Protocol.IQ_CHUNK_SAMPLES * 2)
         var synced = false
@@ -273,9 +419,11 @@ class KtosUsb2Transport private constructor(
 
         try {
             for (i in 0 until qd) {
-                if (!reqs[i].initialize(connection, epIqIn)) {
+                if (iqStopFlag.get() || closed.get()) return
+                if (!reqs[i].initialize()) {
                     throw KtosException(KtosUsb2Protocol.ERR_EIO, "UsbRequest.initialize(epIqIn) failed")
                 }
+                initialized[i] = true
                 reqs[i].clientData = i
                 bufs[i].clear()
                 if (reqs[i].queue(bufs[i])) {
@@ -284,8 +432,8 @@ class KtosUsb2Transport private constructor(
             }
 
             while (!iqStopFlag.get() && !closed.get()) {
-                val done: UsbRequest? = try {
-                    connection.requestWait(150L)
+                val done: Any? = try {
+                    backend.requestWait(150L)
                 } catch (_: TimeoutException) {
                     null
                 } catch (e: Exception) {
@@ -294,7 +442,7 @@ class KtosUsb2Transport private constructor(
                 }
                 if (done == null) continue
 
-                val idx = (done.clientData as? Int) ?: continue
+                val idx = (done as? Int) ?: continue
                 if (idx !in 0 until qd) continue
                 inflight[idx] = false
 
@@ -375,8 +523,8 @@ class KtosUsb2Transport private constructor(
             while (remaining > 0 && attempts < qd + 4) {
                 attempts++
                 try {
-                    val done = connection.requestWait(80L) ?: break
-                    val idx = (done.clientData as? Int) ?: continue
+                    val done = backend.requestWait(80L) ?: break
+                    val idx = (done as? Int) ?: continue
                     if (idx in 0 until qd && inflight[idx]) {
                         inflight[idx] = false
                         remaining--
@@ -386,9 +534,11 @@ class KtosUsb2Transport private constructor(
                 }
             }
             for (i in 0 until qd) {
-                try {
-                    reqs[i].close()
-                } catch (_: Throwable) {
+                if (initialized[i]) {
+                    try {
+                        reqs[i].close()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -400,11 +550,13 @@ class KtosUsb2Transport private constructor(
         onDroppedChunk: () -> Unit,
         onNeedKeyframe: () -> Unit
     ) {
+        if (screenStopFlag.get() || closed.get()) return
         val qd = IQ_QUEUE_DEPTH
-        val reqs = Array(qd) { UsbRequest() }
+        val reqs = Array(qd) { backend.createIqRequest() }
         val bufs = Array(qd) {
             ByteBuffer.allocateDirect(KtosUsb2Protocol.IQ_AIO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         }
+        val initialized = BooleanArray(qd)
         val inflight = BooleanArray(qd)
         val fbDirect = ByteBuffer.allocateDirect(KtosUsb2Protocol.SCREEN_FB_BYTES)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -421,9 +573,11 @@ class KtosUsb2Transport private constructor(
 
         try {
             for (i in 0 until qd) {
-                if (!reqs[i].initialize(connection, epIqIn)) {
+                if (screenStopFlag.get() || closed.get()) return
+                if (!reqs[i].initialize()) {
                     throw KtosException(KtosUsb2Protocol.ERR_EIO, "UsbRequest.initialize(epIqIn) failed")
                 }
+                initialized[i] = true
                 reqs[i].clientData = i
                 bufs[i].clear()
                 if (reqs[i].queue(bufs[i])) {
@@ -432,8 +586,8 @@ class KtosUsb2Transport private constructor(
             }
 
             while (!screenStopFlag.get() && !closed.get()) {
-                val done: UsbRequest? = try {
-                    connection.requestWait(150L)
+                val done: Any? = try {
+                    backend.requestWait(150L)
                 } catch (_: TimeoutException) {
                     null
                 } catch (e: Exception) {
@@ -442,7 +596,7 @@ class KtosUsb2Transport private constructor(
                 }
                 if (done == null) continue
 
-                val idx = (done.clientData as? Int) ?: continue
+                val idx = (done as? Int) ?: continue
                 if (idx !in 0 until qd) continue
                 inflight[idx] = false
 
@@ -596,8 +750,8 @@ class KtosUsb2Transport private constructor(
             while (remaining > 0 && attempts < qd + 4) {
                 attempts++
                 try {
-                    val done = connection.requestWait(80L) ?: break
-                    val idx = (done.clientData as? Int) ?: continue
+                    val done = backend.requestWait(80L) ?: break
+                    val idx = (done as? Int) ?: continue
                     if (idx in 0 until qd && inflight[idx]) {
                         inflight[idx] = false
                         remaining--
@@ -607,19 +761,107 @@ class KtosUsb2Transport private constructor(
                 }
             }
             for (i in 0 until qd) {
-                try {
-                    reqs[i].close()
-                } catch (_: Throwable) {
+                if (initialized[i]) {
+                    try {
+                        reqs[i].close()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        stopIqReader()
-        stopScreenReader()
-        synchronized(ctrlLock) {
+        closed.set(true)
+        iqStopFlag.set(true)
+        screenStopFlag.set(true)
+
+        var doNativeClose = false
+        synchronized(connStateLock) {
+            closing = true
+            if (activeOps == 0 && !nativeCloseClaimed) {
+                nativeCloseClaimed = true
+                doNativeClose = true
+            }
+        }
+        if (doNativeClose) {
+            finishNativeClose()
+            return
+        }
+
+        val cur = Thread.currentThread()
+        val onReaderThread = (cur === iqThread || cur === screenThread)
+        if (onReaderThread) {
+            // Defer native close to this reader thread's own finally -> releaseConnection().
+            return
+        }
+
+        synchronized(ep3Lock) {
+            stopIqReaderLocked(CLOSE_JOIN_TIMEOUT_MS)
+            stopScreenReaderLocked(CLOSE_JOIN_TIMEOUT_MS)
+        }
+
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_WAIT_TIMEOUT_MS)
+        var interrupted = false
+        try {
+            synchronized(connStateLock) {
+                while (!nativeCloseCompleted) {
+                    val remNs = deadline - System.nanoTime()
+                    if (remNs <= 0L) break
+                    val remMs = (remNs / 1_000_000L).coerceAtLeast(1L)
+                    try {
+                        connStateLock.wait(remMs)
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private class AndroidUsbAioRequest(
+        private val connection: UsbDeviceConnection,
+        private val epIqIn: UsbEndpoint
+    ) : UsbAioRequest {
+        private val raw = UsbRequest()
+        override var clientData: Any?
+            get() = raw.clientData
+            set(value) {
+                raw.clientData = value
+            }
+
+        override fun initialize(): Boolean = raw.initialize(connection, epIqIn)
+        override fun queue(buffer: ByteBuffer): Boolean = raw.queue(buffer)
+        override fun cancel(): Boolean = raw.cancel()
+        override fun close() = raw.close()
+    }
+
+    private class AndroidUsbBackend(
+        private val connection: UsbDeviceConnection,
+        private val usbInterface: UsbInterface,
+        private val epCtrlIn: UsbEndpoint,
+        private val epCtrlOut: UsbEndpoint,
+        private val epIqIn: UsbEndpoint
+    ) : UsbBackend {
+        override fun bulkTransferCtrlOut(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+            connection.bulkTransfer(epCtrlOut, buffer, offset, length, timeoutMs)
+
+        override fun bulkTransferCtrlIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+            connection.bulkTransfer(epCtrlIn, buffer, offset, length, timeoutMs)
+
+        override fun bulkTransferIqIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+            connection.bulkTransfer(epIqIn, buffer, offset, length, timeoutMs)
+
+        override fun createIqRequest(): UsbAioRequest = AndroidUsbAioRequest(connection, epIqIn)
+
+        override fun requestWait(timeoutMs: Long): Any? {
+            val done = connection.requestWait(timeoutMs) ?: return null
+            return done.clientData ?: UNEXPECTED_REQUEST_TOKEN
+        }
+
+        override fun releaseAndClose() {
             try {
                 connection.releaseInterface(usbInterface)
             } catch (_: Throwable) {
@@ -634,6 +876,10 @@ class KtosUsb2Transport private constructor(
     companion object {
         const val DEFAULT_CTRL_TIMEOUT_MS = 10_000
         private const val IQ_QUEUE_DEPTH = 8
+        private const val READER_JOIN_TIMEOUT_MS = 2_500L
+        private const val CLOSE_JOIN_TIMEOUT_MS = 5_000L
+        private const val CLOSE_WAIT_TIMEOUT_MS = 12_000L
+        private val UNEXPECTED_REQUEST_TOKEN = Any()
 
         /**
          * Find the vendor-specific KTOS USB 2.0 FunctionFS interface on a UsbDevice.
@@ -697,7 +943,14 @@ class KtosUsb2Transport private constructor(
                     "Failed to claim KTOS USB2 interface #${intf.id}"
                 )
             }
-            return KtosUsb2Transport(device, conn, intf, ctrlIn, ctrlOut, iqIn)
+            val epInfo = KtosEndpointInfo(
+                interfaceNumber = intf.id,
+                ctrlInAddress = ctrlIn.address,
+                ctrlOutAddress = ctrlOut.address,
+                iqInAddress = iqIn.address
+            )
+            val backend = AndroidUsbBackend(conn, intf, ctrlIn, ctrlOut, iqIn)
+            return KtosUsb2Transport(device, backend, epInfo)
         }
     }
 }

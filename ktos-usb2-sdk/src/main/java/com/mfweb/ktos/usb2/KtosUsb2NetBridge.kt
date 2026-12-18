@@ -26,6 +26,7 @@ import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -413,6 +414,7 @@ class KtosUsb2NetBridge(
     private val lastHostOnline = AtomicBoolean(false)
     private val lastUsbRpcMs = AtomicLong(0L)
 
+    private val lifecycleLock = Any()
     private val activeSession = AtomicReference<TransferSession?>(null)
     private val wakeLock = Object()
     private val finishSync = Any()
@@ -435,7 +437,23 @@ class KtosUsb2NetBridge(
     @Volatile
     private var httpExec: ExecutorService? = null
 
+    @Volatile
+    private var httpWorkerThread: Thread? = null
+
     val isRunning: Boolean get() = running.get()
+
+    internal fun isOnInternalThread(): Boolean {
+        val cur = Thread.currentThread()
+        return cur === bridgeThread || cur === httpWorkerThread
+    }
+
+    internal fun requestStopAsync() {
+        stopFlag.set(true)
+        activeSession.get()?.cancel()
+        synchronized(wakeLock) {
+            wakeLock.notifyAll()
+        }
+    }
 
     private class TransferSession(
         val reqId: Int,
@@ -475,56 +493,105 @@ class KtosUsb2NetBridge(
     }
 
     fun start() {
-        if (!running.compareAndSet(false, true)) return
-        stopFlag.set(false)
-        lastHostOnline.set(false)
-        lastUsbRpcMs.set(0L)
-        httpExec = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "ktos-usb2-net-http").apply { isDaemon = true }
+        synchronized(lifecycleLock) {
+            if (running.get() || bridgeThread?.isAlive == true) return
+            stopFlag.set(false)
+            lastHostOnline.set(false)
+            lastUsbRpcMs.set(0L)
+            val exec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "ktos-usb2-net-http").apply {
+                    isDaemon = true
+                    httpWorkerThread = this
+                }
+            }
+            val t = Thread({ runBridgeLoop(exec) }, "ktos-usb2-net-bridge").apply { isDaemon = true }
+            httpExec = exec
+            bridgeThread = t
+            running.set(true)
+            try {
+                t.start()
+            } catch (e: Throwable) {
+                running.set(false)
+                bridgeThread = null
+                httpExec = null
+                exec.shutdownNow()
+                throw e
+            }
         }
-        val t = Thread({ runBridgeLoop() }, "ktos-usb2-net-bridge").apply { isDaemon = true }
-        bridgeThread = t
-        t.start()
     }
 
     fun stop() {
-        if (!running.get() && bridgeThread == null) return
-        stopFlag.set(true)
-        activeSession.get()?.cancel()
-        synchronized(wakeLock) {
-            wakeLock.notifyAll()
-        }
-        val t = bridgeThread
-        if (t != null && t !== Thread.currentThread()) {
-            try {
-                t.join(2_000L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        requestStopAsync()
+        if (isOnInternalThread()) return
+        var notifyStopped = false
+        synchronized(lifecycleLock) {
+            if (!running.get() && bridgeThread == null && httpExec == null) return
+            stopFlag.set(true)
+            activeSession.get()?.cancel()
+            synchronized(wakeLock) {
+                wakeLock.notifyAll()
             }
-        }
-        bridgeThread = null
 
-        val exec = httpExec
-        httpExec = null
-        if (exec != null) {
-            exec.shutdownNow()
-        }
-
-        if (channel.isOpen) {
-            try {
-                val req = KtosUsb2Protocol.encodeNetPollReq(
-                    hostFlags = KtosUsb2Protocol.NET_HOST_STOPPING,
-                    maxChunkBytes = effectiveChunkCap(),
-                    activeReqId = 0
-                )
-                channel.rpc(KtosUsb2Protocol.OP_NET_POLL, req, timeoutMs = STOP_RPC_TIMEOUT_MS)
-            } catch (_: Throwable) {
+            val t = bridgeThread
+            if (t != null && t !== Thread.currentThread()) {
+                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_JOIN_TIMEOUT_MS)
+                var interrupted = false
+                try {
+                    while (t.isAlive) {
+                        val remNs = deadline - System.nanoTime()
+                        if (remNs <= 0L) break
+                        val remMs = (remNs / 1_000_000L).coerceAtLeast(1L)
+                        try {
+                            t.join(remMs)
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                } finally {
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+                if (!t.isAlive) {
+                    bridgeThread = null
+                }
+            } else if (t == null) {
+                bridgeThread = null
             }
-        }
 
-        val wasOnline = lastHostOnline.getAndSet(false)
-        val wasRunning = running.getAndSet(false)
-        if (wasRunning || wasOnline) {
+            val exec = httpExec
+            httpExec = null
+            if (exec != null) {
+                exec.shutdownNow()
+                var interrupted = false
+                try {
+                    if (!exec.isTerminated) {
+                        try {
+                            exec.awaitTermination(HTTP_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                } finally {
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+            }
+
+            if (channel.isOpen) {
+                try {
+                    val req = KtosUsb2Protocol.encodeNetPollReq(
+                        hostFlags = KtosUsb2Protocol.NET_HOST_STOPPING,
+                        maxChunkBytes = effectiveChunkCap(),
+                        activeReqId = 0
+                    )
+                    channel.rpc(KtosUsb2Protocol.OP_NET_POLL, req, timeoutMs = STOP_RPC_TIMEOUT_MS)
+                } catch (_: Throwable) {
+                }
+            }
+
+            val wasOnline = lastHostOnline.getAndSet(false)
+            val wasRunning = running.getAndSet(false)
+            notifyStopped = wasRunning || wasOnline
+        }
+        if (notifyStopped) {
             notifyStateChanged(false, false)
         }
     }
@@ -569,7 +636,7 @@ class KtosUsb2NetBridge(
         return online to flags
     }
 
-    private fun runBridgeLoop() {
+    private fun runBridgeLoop(exec: ExecutorService) {
         val idlePollMs = config.pollIntervalIdleMs.coerceIn(5L, 1_500L)
         val heartbeatMs = config.heartbeatIntervalMs.coerceIn(50L, 1_500L)
         var consecutiveErrors = 0
@@ -631,10 +698,17 @@ class KtosUsb2NetBridge(
                             config.listener?.onRequestStarted(req)
                         } catch (_: Throwable) {
                         }
-                        val exec = httpExec
-                        if (exec != null && !exec.isShutdown) {
-                            exec.execute { runTransfer(newSession, req) }
+                        val submitted = if (!stopFlag.get() && !exec.isShutdown) {
+                            try {
+                                exec.execute { runTransfer(newSession, req) }
+                                true
+                            } catch (_: Throwable) {
+                                false
+                            }
                         } else {
+                            false
+                        }
+                        if (!submitted) {
                             newSession.cancel()
                             activeSession.compareAndSet(newSession, null)
                         }
@@ -648,6 +722,7 @@ class KtosUsb2NetBridge(
             }
         } finally {
             activeSession.get()?.cancel()
+            exec.shutdownNow()
             val wasRunning = running.getAndSet(false)
             val wasOnline = lastHostOnline.getAndSet(false)
             if (wasRunning || wasOnline) {
@@ -1142,6 +1217,8 @@ class KtosUsb2NetBridge(
     companion object {
         private const val RPC_TIMEOUT_MS = 5_000
         private const val STOP_RPC_TIMEOUT_MS = 500
+        private const val STOP_JOIN_TIMEOUT_MS = 6_000L
+        private const val HTTP_SHUTDOWN_TIMEOUT_MS = 2_000L
         private const val MAX_CONSECUTIVE_USB_ERRORS = 6
         private val EMPTY_BYTES = ByteArray(0)
     }
