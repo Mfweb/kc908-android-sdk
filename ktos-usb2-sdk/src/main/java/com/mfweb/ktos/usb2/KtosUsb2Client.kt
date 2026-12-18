@@ -32,13 +32,23 @@ import java.util.concurrent.atomic.AtomicLong
 class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
     val endpointInfo: KtosEndpointInfo get() = transport.endpointInfo
-    val isOpen: Boolean get() = transport.isOpen
+    val isOpen: Boolean get() = !clientClosed.get() && transport.isOpen
 
+    private val clientClosed = AtomicBoolean(false)
+    private val streamLock = Any()
+    private val netBridgeLock = Any()
+    private val keepaliveLock = Any()
+    private val streamGen = AtomicLong(0L)
     private val iqActive = AtomicBoolean(false)
     private val screenActive = AtomicBoolean(false)
+    @Volatile
+    private var keepaliveThread: Thread? = null
     private val keepaliveExec: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "ktos-usb2-keepalive").apply { isDaemon = true }
+            Thread(r, "ktos-usb2-keepalive").apply {
+                isDaemon = true
+                keepaliveThread = this
+            }
         }
 
     @Volatile
@@ -600,53 +610,79 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
                 throw KtosRateLimitException(config.sampleRateHz, maxRate, config.mode, config.codec)
             }
         }
-        stopScreenMirrorQuietly()
-        stopIqStreamQuietly()
-        resetIqStats()
-
-        // Start EP3 async URB reader BEFORE OP_IQ_START so zero initial frames are lost.
-        transport.startIqReader(
-            onFrame = { frame ->
-                iqFrames.incrementAndGet()
-                iqSamples.addAndGet(frame.sampleCount.toLong())
-                iqWireBytes.addAndGet(frame.wireBytes.toLong())
-                iqRawBytes.addAndGet(frame.sampleCount.toLong() * 4L)
-                if (frame.seqGap > 0) iqSeqGaps.addAndGet(frame.seqGap)
-                if (frame.isRetuned) iqRetunes.incrementAndGet()
-                iqLastRmsDbfs = frame.rmsDbfs
-                iqLastCenterFreqHz = frame.centerFreqHz
-                onFrame(frame)
-            },
-            onError = { err ->
-                iqDecodeErrors.incrementAndGet()
-                onError(err)
+        synchronized(streamLock) {
+            if (clientClosed.get() || !transport.isOpen) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
             }
-        )
+            streamGen.incrementAndGet()
+            stopScreenMirrorQuietlyLocked()
+            stopIqStreamQuietlyLocked()
+            resetIqStats()
 
-        val payload = KtosUsb2Protocol.encodeIqConfig(config)
-        val rep = try {
-            transport.rpc(KtosUsb2Protocol.OP_IQ_START, payload)
-        } catch (t: Throwable) {
-            transport.stopIqReader()
-            throw t
+            // Start EP3 async URB reader BEFORE OP_IQ_START so zero initial frames are lost.
+            transport.startIqReader(
+                onFrame = { frame ->
+                    iqFrames.incrementAndGet()
+                    iqSamples.addAndGet(frame.sampleCount.toLong())
+                    iqWireBytes.addAndGet(frame.wireBytes.toLong())
+                    iqRawBytes.addAndGet(frame.sampleCount.toLong() * 4L)
+                    if (frame.seqGap > 0) iqSeqGaps.addAndGet(frame.seqGap)
+                    if (frame.isRetuned) iqRetunes.incrementAndGet()
+                    iqLastRmsDbfs = frame.rmsDbfs
+                    iqLastCenterFreqHz = frame.centerFreqHz
+                    onFrame(frame)
+                },
+                onError = { err ->
+                    iqDecodeErrors.incrementAndGet()
+                    onError(err)
+                }
+            )
+
+            val payload = KtosUsb2Protocol.encodeIqConfig(config)
+            val rep = try {
+                transport.rpc(KtosUsb2Protocol.OP_IQ_START, payload)
+            } catch (t: Throwable) {
+                transport.stopIqReader()
+                throw t
+            }
+            if (rep.status != 0) {
+                transport.stopIqReader()
+                val st = if (rep.payload.size >= KtosUsb2Protocol.IQ_STATUS_BYTES) {
+                    KtosUsb2Protocol.decodeIqStatus(rep.payload)
+                } else {
+                    null
+                }
+                if (rep.status == KtosUsb2Protocol.ERR_ERANGE && st != null) {
+                    throw KtosRateLimitException(config.sampleRateHz, st.maxRateHz, config.mode, config.codec)
+                }
+                checkRpcStatus(rep.status, "OP_IQ_START")
+            }
+
+            if (clientClosed.get() || !transport.isOpen) {
+                transport.stopIqReader()
+                try {
+                    if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
+                } catch (_: Throwable) {
+                }
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
+            }
+
+            iqStartNs.set(System.nanoTime())
+            iqActive.set(true)
+            try {
+                startKeepalive()
+            } catch (t: Throwable) {
+                iqActive.set(false)
+                streamGen.incrementAndGet()
+                transport.stopIqReader()
+                try {
+                    if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
+                } catch (_: Throwable) {
+                }
+                throw t
+            }
+            return KtosUsb2Protocol.decodeIqStatus(rep.payload)
         }
-        if (rep.status != 0) {
-            transport.stopIqReader()
-            val st = if (rep.payload.size >= KtosUsb2Protocol.IQ_STATUS_BYTES) {
-                KtosUsb2Protocol.decodeIqStatus(rep.payload)
-            } else {
-                null
-            }
-            if (rep.status == KtosUsb2Protocol.ERR_ERANGE && st != null) {
-                throw KtosRateLimitException(config.sampleRateHz, st.maxRateHz, config.mode, config.codec)
-            }
-            checkRpcStatus(rep.status, "OP_IQ_START")
-        }
-
-        iqStartNs.set(System.nanoTime())
-        iqActive.set(true)
-        startKeepalive()
-        return KtosUsb2Protocol.decodeIqStatus(rep.payload)
     }
 
     /**
@@ -669,13 +705,16 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
      * Cleanly stop IQ streaming, stop keepalive, send OP_IQ_STOP, and drain trailing EP3 packets.
      */
     fun stopIqStream(): KtosIqStatus {
-        iqActive.set(false)
-        stopKeepaliveIfIdle()
-        transport.stopIqReader()
-        val rep = transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
-        transport.drainIqPipe()
-        checkRpcStatus(rep.status, "OP_IQ_STOP")
-        return KtosUsb2Protocol.decodeIqStatus(rep.payload)
+        synchronized(streamLock) {
+            streamGen.incrementAndGet()
+            iqActive.set(false)
+            stopKeepaliveIfIdle()
+            transport.stopIqReader()
+            val rep = transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
+            transport.drainIqPipe()
+            checkRpcStatus(rep.status, "OP_IQ_STOP")
+            return KtosUsb2Protocol.decodeIqStatus(rep.payload)
+        }
     }
 
     // =========================================================================
@@ -700,69 +739,95 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         onFrame: (KtosScreenFrame) -> Unit,
         onError: (Throwable) -> Unit = {}
     ): KtosScreenStatus {
-        stopIqStreamQuietly()
-        stopScreenMirrorQuietly()
-        resetScreenStats()
-        lastScreenConfig = config
-
-        // Start EP3 async reader BEFORE OP_SCREEN_START so the initial keyframe is never missed.
-        transport.startScreenReader(
-            onFrame = { frame ->
-                screenFrames.incrementAndGet()
-                if (frame.isKeyframe) screenKeyframes.incrementAndGet()
-                screenWireBytes.addAndGet(frame.wireBytes.toLong())
-                screenRawBytes.addAndGet(frame.rawBytes.toLong())
-                if (frame.seqGap > 0L) screenSeqGaps.addAndGet(frame.seqGap)
-                screenLastDecodeUs = frame.decodeUs
-                val nowNs = System.nanoTime()
-                screenLastFrameNs = nowNs
-                if (screenWinStartNs == 0L) {
-                    screenWinStartNs = nowNs
-                    screenWinFrames = 1L
-                    screenWinBytes = frame.wireBytes.toLong()
-                } else {
-                    screenWinFrames++
-                    screenWinBytes += frame.wireBytes.toLong()
-                    val dtNs = nowNs - screenWinStartNs
-                    if (dtNs >= 500_000_000L) {
-                        val dtSec = dtNs / 1e9
-                        screenInstFps = screenWinFrames / dtSec
-                        screenInstWireMbps = screenWinBytes / dtSec / 1e6
-                        screenWinStartNs = nowNs
-                        screenWinFrames = 0L
-                        screenWinBytes = 0L
-                    }
-                }
-                onFrame(frame)
-            },
-            onError = { err ->
-                screenDecodeErrors.incrementAndGet()
-                onError(err)
-            },
-            onDroppedChunk = {
-                screenDroppedChunks.incrementAndGet()
-            },
-            onNeedKeyframe = {
-                scheduleKeyframeRequest()
+        synchronized(streamLock) {
+            if (clientClosed.get() || !transport.isOpen) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
             }
-        )
+            streamGen.incrementAndGet()
+            stopIqStreamQuietlyLocked()
+            stopScreenMirrorQuietlyLocked()
+            resetScreenStats()
+            lastScreenConfig = config
 
-        val payload = KtosUsb2Protocol.encodeScreenConfig(config)
-        val rep = try {
-            transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, payload)
-        } catch (t: Throwable) {
-            transport.stopScreenReader()
-            throw t
-        }
-        if (rep.status != 0) {
-            transport.stopScreenReader()
-            checkRpcStatus(rep.status, "OP_SCREEN_START")
-        }
+            // Start EP3 async reader BEFORE OP_SCREEN_START so the initial keyframe is never missed.
+            transport.startScreenReader(
+                onFrame = { frame ->
+                    screenFrames.incrementAndGet()
+                    if (frame.isKeyframe) screenKeyframes.incrementAndGet()
+                    screenWireBytes.addAndGet(frame.wireBytes.toLong())
+                    screenRawBytes.addAndGet(frame.rawBytes.toLong())
+                    if (frame.seqGap > 0L) screenSeqGaps.addAndGet(frame.seqGap)
+                    screenLastDecodeUs = frame.decodeUs
+                    val nowNs = System.nanoTime()
+                    screenLastFrameNs = nowNs
+                    if (screenWinStartNs == 0L) {
+                        screenWinStartNs = nowNs
+                        screenWinFrames = 1L
+                        screenWinBytes = frame.wireBytes.toLong()
+                    } else {
+                        screenWinFrames++
+                        screenWinBytes += frame.wireBytes.toLong()
+                        val dtNs = nowNs - screenWinStartNs
+                        if (dtNs >= 500_000_000L) {
+                            val dtSec = dtNs / 1e9
+                            screenInstFps = screenWinFrames / dtSec
+                            screenInstWireMbps = screenWinBytes / dtSec / 1e6
+                            screenWinStartNs = nowNs
+                            screenWinFrames = 0L
+                            screenWinBytes = 0L
+                        }
+                    }
+                    onFrame(frame)
+                },
+                onError = { err ->
+                    screenDecodeErrors.incrementAndGet()
+                    onError(err)
+                },
+                onDroppedChunk = {
+                    screenDroppedChunks.incrementAndGet()
+                },
+                onNeedKeyframe = {
+                    scheduleKeyframeRequest()
+                }
+            )
 
-        screenStartNs.set(System.nanoTime())
-        screenActive.set(true)
-        startKeepalive()
-        return KtosUsb2Protocol.decodeScreenStatus(rep.payload)
+            val payload = KtosUsb2Protocol.encodeScreenConfig(config)
+            val rep = try {
+                transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, payload)
+            } catch (t: Throwable) {
+                transport.stopScreenReader()
+                throw t
+            }
+            if (rep.status != 0) {
+                transport.stopScreenReader()
+                checkRpcStatus(rep.status, "OP_SCREEN_START")
+            }
+
+            if (clientClosed.get() || !transport.isOpen) {
+                transport.stopScreenReader()
+                try {
+                    if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
+                } catch (_: Throwable) {
+                }
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
+            }
+
+            screenStartNs.set(System.nanoTime())
+            screenActive.set(true)
+            try {
+                startKeepalive()
+            } catch (t: Throwable) {
+                screenActive.set(false)
+                streamGen.incrementAndGet()
+                transport.stopScreenReader()
+                try {
+                    if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
+                } catch (_: Throwable) {
+                }
+                throw t
+            }
+            return KtosUsb2Protocol.decodeScreenStatus(rep.payload)
+        }
     }
 
     /**
@@ -778,13 +843,16 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
      * Cleanly stop screen mirroring, release any stuck touch/PTT on device, and drain EP3.
      */
     fun stopScreenMirror(): KtosScreenStatus {
-        screenActive.set(false)
-        stopKeepaliveIfIdle()
-        transport.stopScreenReader()
-        val rep = transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
-        transport.drainIqPipe()
-        checkRpcStatus(rep.status, "OP_SCREEN_STOP")
-        return KtosUsb2Protocol.decodeScreenStatus(rep.payload)
+        synchronized(streamLock) {
+            streamGen.incrementAndGet()
+            screenActive.set(false)
+            stopKeepaliveIfIdle()
+            transport.stopScreenReader()
+            val rep = transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
+            transport.drainIqPipe()
+            checkRpcStatus(rep.status, "OP_SCREEN_STOP")
+            return KtosUsb2Protocol.decodeScreenStatus(rep.payload)
+        }
     }
 
     fun screenStreamStats(): KtosScreenStreamStats {
@@ -898,14 +966,30 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
      * concurrently with Screen Mirror / IQ / MCP.
      */
     fun startNetworkBridge(config: KtosNetBridgeConfig = KtosNetBridgeConfig()): KtosUsb2NetBridge {
-        stopNetworkBridge()
-        val bridge = KtosUsb2NetBridge(transport, config)
-        netBridge = bridge
-        bridge.start()
-        return bridge
+        synchronized(netBridgeLock) {
+            if (clientClosed.get() || !transport.isOpen) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
+            }
+            stopNetworkBridgeLocked()
+            val bridge = KtosUsb2NetBridge(transport, config)
+            bridge.start()
+            netBridge = bridge
+            return bridge
+        }
     }
 
     fun stopNetworkBridge() {
+        val current = netBridge
+        if (current != null && current.isOnInternalThread()) {
+            current.requestStopAsync()
+            return
+        }
+        synchronized(netBridgeLock) {
+            stopNetworkBridgeLocked()
+        }
+    }
+
+    private fun stopNetworkBridgeLocked() {
         val bridge = netBridge
         netBridge = null
         bridge?.stop()
@@ -937,10 +1021,10 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         val prev = screenLastKeyframeReqMs.get()
         if (now - prev < 400L) return
         if (!screenLastKeyframeReqMs.compareAndSet(prev, now)) return
-        if (!screenActive.get() || !transport.isOpen) return
+        if (clientClosed.get() || !screenActive.get() || !transport.isOpen) return
         try {
             keepaliveExec.execute {
-                if (screenActive.get() && transport.isOpen) {
+                if (!clientClosed.get() && screenActive.get() && transport.isOpen) {
                     try {
                         transport.rpc(KtosUsb2Protocol.OP_SCREEN_KEYFRAME, timeoutMs = FAST_CTRL_TIMEOUT_MS)
                     } catch (_: Throwable) {
@@ -986,70 +1070,92 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         iqLastCenterFreqHz = 0L
     }
 
-    @Synchronized
     private fun startKeepalive() {
-        if (keepaliveTask != null && !keepaliveTask!!.isCancelled) return
-        keepaliveTask = keepaliveExec.scheduleAtFixedRate({
-            if (!transport.isOpen) return@scheduleAtFixedRate
-            val wantScreen = screenActive.get()
-            val wantIq = iqActive.get()
-            if (!wantScreen && !wantIq) return@scheduleAtFixedRate
-            try {
-                if (wantScreen && !wantIq) {
-                    // Use non-blocking OP_SCREEN_STATUS (pure SHM read on device) so FPGA profile
-                    // switches (Wi-Fi/LoRa/BT/Zigbee analyzers) can never stall keepalive.
-                    val st = screenStatus(timeoutMs = FAST_CTRL_TIMEOUT_MS)
-                    if (!st.active && screenActive.get()) {
-                        // Self-heal if device stopped screen mirror after a transient pause/timeout.
-                        val cfg = KtosUsb2Protocol.encodeScreenConfig(lastScreenConfig)
-                        transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, cfg, timeoutMs = FAST_CTRL_TIMEOUT_MS)
-                    }
-                } else {
-                    val info = ping(timeoutMs = FAST_CTRL_TIMEOUT_MS)
-                    if (!info.enabled) {
-                        // Remote FN3 USB2 gate was closed on the instrument panel.
-                        iqActive.set(false)
-                        screenActive.set(false)
-                        transport.stopIqReader()
-                        transport.stopScreenReader()
-                    }
-                }
-            } catch (_: KtosGateClosedException) {
-                iqActive.set(false)
-                screenActive.set(false)
-                transport.stopIqReader()
-                transport.stopScreenReader()
-            } catch (_: Throwable) {
+        synchronized(keepaliveLock) {
+            if (clientClosed.get() || keepaliveExec.isShutdown) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
             }
-        }, SCREEN_KEEPALIVE_INTERVAL_MS, SCREEN_KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
-    }
-
-    @Synchronized
-    private fun stopKeepaliveIfIdle() {
-        if (!iqActive.get() && !screenActive.get()) {
-            keepaliveTask?.cancel(false)
-            keepaliveTask = null
+            if (keepaliveTask != null && !keepaliveTask!!.isCancelled) return
+            keepaliveTask = keepaliveExec.scheduleAtFixedRate({
+                runKeepaliveTick()
+            }, SCREEN_KEEPALIVE_INTERVAL_MS, SCREEN_KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
         }
     }
 
-    private fun stopIqStreamQuietly() {
+    internal fun runKeepaliveTick() {
+        if (clientClosed.get() || !transport.isOpen) return
+        val gen = streamGen.get()
+        val wantScreen = screenActive.get()
+        val wantIq = iqActive.get()
+        if (!wantScreen && !wantIq) return
+        try {
+            if (wantScreen && !wantIq) {
+                // Use non-blocking OP_SCREEN_STATUS (pure SHM read on device) so FPGA profile
+                // switches (Wi-Fi/LoRa/BT/Zigbee analyzers) can never stall keepalive.
+                val st = screenStatus(timeoutMs = FAST_CTRL_TIMEOUT_MS)
+                if (!st.active && screenActive.get() && streamGen.get() == gen) {
+                    synchronized(streamLock) {
+                        if (!clientClosed.get() && transport.isOpen &&
+                            screenActive.get() && !iqActive.get() && streamGen.get() == gen
+                        ) {
+                            // Self-heal if device stopped screen mirror after a transient pause/timeout.
+                            val cfg = KtosUsb2Protocol.encodeScreenConfig(lastScreenConfig)
+                            transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, cfg, timeoutMs = FAST_CTRL_TIMEOUT_MS)
+                        }
+                    }
+                }
+            } else {
+                val info = ping(timeoutMs = FAST_CTRL_TIMEOUT_MS)
+                if (!info.enabled) {
+                    // Remote FN3 USB2 gate was closed on the instrument panel.
+                    abortStreamsFromKeepalive(gen)
+                }
+            }
+        } catch (_: KtosGateClosedException) {
+            abortStreamsFromKeepalive(gen)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun abortStreamsFromKeepalive(expectedGen: Long) {
+        synchronized(streamLock) {
+            if (streamGen.get() != expectedGen) return
+            streamGen.incrementAndGet()
+            iqActive.set(false)
+            screenActive.set(false)
+            transport.stopIqReader()
+            transport.stopScreenReader()
+            stopKeepaliveIfIdle()
+        }
+    }
+
+    private fun stopKeepaliveIfIdle() {
+        synchronized(keepaliveLock) {
+            if (!iqActive.get() && !screenActive.get()) {
+                keepaliveTask?.cancel(false)
+                keepaliveTask = null
+            }
+        }
+    }
+
+    private fun stopIqStreamQuietlyLocked() {
         if (iqActive.getAndSet(false)) {
             stopKeepaliveIfIdle()
             transport.stopIqReader()
             try {
-                transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
+                if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
             } catch (_: Throwable) {
             }
             transport.drainIqPipe()
         }
     }
 
-    private fun stopScreenMirrorQuietly() {
+    private fun stopScreenMirrorQuietlyLocked() {
         if (screenActive.getAndSet(false)) {
             stopKeepaliveIfIdle()
             transport.stopScreenReader()
             try {
-                transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
+                if (transport.isOpen) transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
             } catch (_: Throwable) {
             }
             transport.drainIqPipe()
@@ -1074,10 +1180,32 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
     }
 
     override fun close() {
+        clientClosed.set(true)
         stopNetworkBridge()
-        stopScreenMirrorQuietly()
-        stopIqStreamQuietly()
-        keepaliveExec.shutdownNow()
+        synchronized(streamLock) {
+            streamGen.incrementAndGet()
+            stopScreenMirrorQuietlyLocked()
+            stopIqStreamQuietlyLocked()
+            synchronized(keepaliveLock) {
+                keepaliveTask?.cancel(false)
+                keepaliveTask = null
+                keepaliveExec.shutdownNow()
+            }
+        }
+        if (Thread.currentThread() !== keepaliveThread) {
+            var interrupted = false
+            try {
+                if (!keepaliveExec.isTerminated) {
+                    try {
+                        keepaliveExec.awaitTermination(1_500L, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+        }
         transport.close()
     }
 
