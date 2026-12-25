@@ -61,6 +61,7 @@ extern "C" {
 #define KC_USB2_IQ_FRAME_MAGIC UINT32_C(0x3151494B)     /* 'KIQ1' */
 #define KC_USB2_DEMOD_FRAME_MAGIC UINT32_C(0x314D444B)  /* 'KDM1' */
 #define KC_USB2_SCREEN_FRAME_MAGIC UINT32_C(0x3143534B) /* 'KSC1' */
+#define KC_USB2_TELEM_FRAME_MAGIC UINT32_C(0x314C544B)  /* 'KTL1' */
 #define KC_USB2_IQ_IPC_MAGIC UINT32_C(0x31504955)       /* 'UIP1' */
 #define KC_USB2_NET_IPC_MAGIC UINT32_C(0x31544E55)      /* 'UNT1' */
 
@@ -83,16 +84,21 @@ extern "C" {
  * Reserving >40% wire headroom keeps MCP RPCs, UI updates, Mass Storage, and
  * debug RNDIS responsive and prevents DMA/USB starvation. */
 #define KC_USB2_WIRE_BUDGET_BPS UINT32_C(25000000)       /* 25.0 MB/s (23.84 MiB/s) */
+#define KC_USB2_BW_WARN_PCT 80u                          /* Warn at >= 80% wire budget */
+#define KC_USB2_BW_CRIT_PCT 95u                          /* Critical at >= 95% wire budget */
 #define KC_USB2_IQ_MIN_RATE_HZ UINT32_C(2500)            /* 40 MHz / 16384 = 2441 Hz */
 #define KC_USB2_IQ_MAX_RATE_CS16_HZ UINT32_C(6000000)    /* 6.0 MSPS * 4 B = 24.0 MB/s */
 #define KC_USB2_IQ_MAX_RATE_BP_WIDE_HZ UINT32_C(6000000) /* 6.0 MSPS worst-case 24.1 MB/s */
 #define KC_USB2_IQ_MAX_RATE_BP_TAP_HZ UINT32_C(5000000)  /* 40 MHz / 8 = 5.0 MSPS */
 #define KC_USB2_IQ_MAX_RATE_PACK12_HZ UINT32_C(8000000)  /* 8.0 MSPS * 3 B = 24.0 MB/s */
 
-/* Block size for NEON Block-BitPack codec and SHM IQ ring geometry. */
+/* Block size for NEON Block-BitPack codec and SHM IQ/telemetry ring geometry. */
 #define KC_USB2_IQ_BP_BLOCK_SAMPLES 64u
 #define KC_USB2_IQ_CHUNK_SAMPLES 8000u /* 4 * KC_DEMOD_SAMPLES (2000) = 32000 B CS16 */
 #define KC_USB2_IQ_RING_SLOTS 128u     /* 128 * 8000 = 1,024,000 IQ samples (~4.1 MiB) */
+#define KC_USB2_TELEM_MAX_PAYLOAD 4096u
+#define KC_USB2_TELEM_RING_SLOTS 64u
+#define KC_USB2_SPECTRUM_MAX_BINS 800u
 
 enum kc_usb2_opcode {
     KC_USB2_OP_PING = 0x01u,
@@ -118,6 +124,12 @@ enum kc_usb2_opcode {
     KC_USB2_OP_NET_RESP_DATA = 0x43u,
     KC_USB2_OP_NET_FINISH = 0x44u,
     KC_USB2_OP_NET_STATUS = 0x45u,
+    KC_USB2_OP_MODE_SET = 0x50u,
+    KC_USB2_OP_MODE_GET = 0x51u,
+    KC_USB2_OP_SUB_SET = 0x52u,
+    KC_USB2_OP_SUB_STATUS = 0x53u,
+    KC_USB2_OP_SUB_POLL = 0x54u,
+    KC_USB2_OP_BW_STATUS = 0x55u,
 };
 
 enum kc_usb2_screen_pixfmt {
@@ -552,6 +564,336 @@ typedef struct {
     uint32_t bytes; /* Payload bytes following header */
 } kc_usb2_net_ipc_hdr;
 
+/* ============================================================================
+ * USB2 Subscription Model & Pure Data Mode (Issues #70 & #58)
+ *
+ * Control EP (EP2 OUT / EP1 IN) manages operating mode and per-stream
+ * subscriptions independently so compatible streams run concurrently on EP3 IN
+ * framed by magic ('KSC1' screen, 'KIQ1' IQ, 'KDM1' demod PCM, 'KTL1' telemetry
+ * / spectrum / receiver / bandwidth events).
+ *
+ * - SCREEN_MIRROR (default): local UI stays interactive; only non-conflicting
+ *   background streams (SCREEN, BARO, ATTITUDE, GPS, POWER, EVENTS) may be
+ *   subscribed. Resource-conflicting streams/commands are rejected (-EPERM).
+ * - PURE_DATA: KC908 takes over the LCD fullscreen and locks out local UI
+ *   input/page changes (with safe hardware escape), allowing the host to
+ *   subscribe and schedule all internal resources (IQ, DEMOD, SPECTRUM,
+ *   RECEIVER, plus all background telemetry) without UI page conflicts.
+ * ============================================================================ */
+
+enum kc_usb2_mode {
+    KC_USB2_MODE_SCREEN_MIRROR = 0u,
+    KC_USB2_MODE_PURE_DATA = 1u,
+};
+
+/* kc_usb2_mode_req.flags */
+#define KC_USB2_MODE_REQ_KEEP_BG_SUBS (1u << 0) /* Preserve BARO/ATTITUDE/GPS/POWER/EVENTS */
+
+/* kc_usb2_mode_status.flags */
+#define KC_USB2_MODE_FLAG_UI_LOCKED (1u << 0)
+#define KC_USB2_MODE_FLAG_FULLSCREEN (1u << 1)
+#define KC_USB2_MODE_FLAG_LOCAL_ESCAPED (1u << 2)
+#define KC_USB2_MODE_FLAG_BW_WARNING (1u << 3)
+#define KC_USB2_MODE_FLAG_BW_CRITICAL (1u << 4)
+
+enum kc_usb2_stream_id {
+    KC_USB2_STREAM_SCREEN = 0u,   /* EP3 'KSC1': Screen mirror (Screen Mirror mode only) */
+    KC_USB2_STREAM_BARO = 1u,     /* EP3 'KTL1': Barometer, altitude & board temps */
+    KC_USB2_STREAM_ATTITUDE = 2u, /* EP3 'KTL1': IMU accel/gyro/mag + pitch/roll/yaw/heading */
+    KC_USB2_STREAM_GPS = 3u,      /* EP3 'KTL1': HW GPS fix/satellites/UTC */
+    KC_USB2_STREAM_POWER = 4u,    /* EP3 'KTL1': Battery mV/%, DC/USB mV, CPU freq/util */
+    KC_USB2_STREAM_IQ = 5u,       /* EP3 'KIQ1': Raw IQ stream (Pure Data mode only) */
+    KC_USB2_STREAM_DEMOD = 6u,    /* EP3 'KDM1': Demod PCM audio (Pure Data mode only) */
+    KC_USB2_STREAM_SPECTRUM = 7u, /* EP3 'KTL1': RF spectrum bins (Pure Data mode only) */
+    KC_USB2_STREAM_RECEIVER = 8u, /* EP3 'KTL1': RF receiver state/level (Pure Data mode only) */
+    KC_USB2_STREAM_EVENTS = 9u,   /* EP3 'KTL1': Bandwidth/mode/conflict alerts */
+    KC_USB2_STREAM_COUNT = 10u,
+};
+
+#define KC_USB2_SUB_BIT(id) (UINT32_C(1) << (id))
+
+#define KC_USB2_BG_TELEM_MASK                                                                      \
+    (KC_USB2_SUB_BIT(KC_USB2_STREAM_BARO) | KC_USB2_SUB_BIT(KC_USB2_STREAM_ATTITUDE) |             \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_GPS) | KC_USB2_SUB_BIT(KC_USB2_STREAM_POWER) |                 \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_EVENTS))
+
+#define KC_USB2_SCREEN_MIRROR_ALLOWED_MASK                                                         \
+    (KC_USB2_SUB_BIT(KC_USB2_STREAM_SCREEN) | KC_USB2_BG_TELEM_MASK)
+
+#define KC_USB2_PURE_DATA_ALLOWED_MASK                                                             \
+    (KC_USB2_BG_TELEM_MASK | KC_USB2_SUB_BIT(KC_USB2_STREAM_IQ) |                                  \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_DEMOD) | KC_USB2_SUB_BIT(KC_USB2_STREAM_SPECTRUM) |            \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_RECEIVER))
+
+#define KC_USB2_BACKEND_TELEM_MASK                                                                 \
+    (KC_USB2_SUB_BIT(KC_USB2_STREAM_BARO) | KC_USB2_SUB_BIT(KC_USB2_STREAM_ATTITUDE) |             \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_GPS) | KC_USB2_SUB_BIT(KC_USB2_STREAM_POWER) |                 \
+     KC_USB2_SUB_BIT(KC_USB2_STREAM_SPECTRUM) | KC_USB2_SUB_BIT(KC_USB2_STREAM_RECEIVER))
+
+enum kc_usb2_sub_action {
+    KC_USB2_SUB_UNSUBSCRIBE = 0u,
+    KC_USB2_SUB_SUBSCRIBE = 1u,
+    KC_USB2_SUB_CLEAR_ALL = 2u,
+};
+
+enum kc_usb2_bw_level {
+    KC_USB2_BW_OK = 0u,
+    KC_USB2_BW_WARN = 1u,
+    KC_USB2_BW_CRITICAL = 2u,
+};
+
+/* kc_usb2_bw_status.warn_flags */
+#define KC_USB2_BW_FLAG_HIGH_UTIL (1u << 0)    /* total_wire_bps >= KC_USB2_BW_WARN_PCT */
+#define KC_USB2_BW_FLAG_OVER_BUDGET (1u << 1)  /* total_wire_bps >= KC_USB2_BW_CRIT_PCT */
+#define KC_USB2_BW_FLAG_EST_EXCEEDED (1u << 2) /* estimated_bps > KC_USB2_WIRE_BUDGET_BPS */
+#define KC_USB2_BW_FLAG_DROPS (1u << 3)        /* active frame drops observed in window */
+#define KC_USB2_BW_FLAG_BACKPRESSURE (1u << 4) /* EP3 AIO queue saturation observed */
+
+enum kc_usb2_telem_format {
+    KC_USB2_TELEM_FMT_BINARY = 0u,
+    KC_USB2_TELEM_FMT_JSON = 1u,
+};
+
+/* kc_usb2_telem_frame_hdr.flags (bit 3 aligns with KC_USB2_FRAME_FLAG_PADDED4) */
+#define KC_USB2_TELEM_FLAG_DISCONTINUITY (1u << 0)
+#define KC_USB2_TELEM_FLAG_PADDED4 (1u << 3)
+#define KC_USB2_TELEM_FLAG_BW_WARNING (1u << 4)
+
+enum kc_usb2_event_type {
+    KC_USB2_EVT_NONE = 0u,
+    KC_USB2_EVT_BW_WARNING = 1u,
+    KC_USB2_EVT_BW_CLEARED = 2u,
+    KC_USB2_EVT_MODE_CHANGED = 3u,
+    KC_USB2_EVT_SUB_CONFLICT = 4u,
+    KC_USB2_EVT_BACKPRESSURE = 5u,
+};
+
+/* 16-byte mode switch request (KC_USB2_OP_MODE_SET payload). */
+typedef struct {
+    uint32_t version;  /* KC_USB2_CTRL_VERSION */
+    uint32_t mode;     /* kc_usb2_mode */
+    uint32_t flags;    /* KC_USB2_MODE_REQ_* */
+    uint32_t reserved; /* Must be 0 */
+} kc_usb2_mode_req;
+
+/* 32-byte mode status snapshot (returned by OP_MODE_SET / OP_MODE_GET). */
+typedef struct {
+    uint32_t version;
+    uint32_t mode;             /* Active kc_usb2_mode */
+    uint32_t flags;            /* KC_USB2_MODE_FLAG_* */
+    uint32_t active_mask;      /* Active subscribed streams bitmask */
+    uint32_t allowed_mask;     /* Allowed streams bitmask in active mode */
+    uint32_t conflict_rejects; /* Cumulative mode-conflict rejections */
+    uint32_t mode_epoch;       /* Monotonic counter bumped on mode switches */
+    int32_t last_error;
+} kc_usb2_mode_status;
+
+/* 64-byte unified subscription control request (KC_USB2_OP_SUB_SET payload). */
+typedef struct {
+    uint32_t version;   /* KC_USB2_CTRL_VERSION */
+    uint32_t action;    /* kc_usb2_sub_action */
+    uint32_t stream_id; /* kc_usb2_stream_id */
+    uint32_t rate_hz;   /* fps / Hz / IQ sample_rate_hz / event min interval ms */
+    uint64_t freq_hz;   /* Center frequency Hz (IQ / SPECTRUM / RECEIVER) */
+    uint32_t param0;    /* Stream-specific param 0 */
+    uint32_t param1;    /* Stream-specific param 1 */
+    uint32_t param2;    /* Stream-specific param 2 */
+    uint32_t param3;    /* Stream-specific param 3 */
+    uint32_t flags;     /* Stream-specific flags */
+    uint32_t reserved0;
+    uint64_t reserved1;
+    uint64_t reserved2;
+} kc_usb2_sub_req;
+
+/* 64-byte unified subscription status reply (returned by OP_SUB_SET / OP_SUB_STATUS). */
+typedef struct {
+    uint32_t version;
+    uint32_t mode;
+    uint32_t mode_flags;
+    uint32_t active_mask;
+    uint32_t allowed_mask;
+    uint32_t bw_level;
+    uint32_t bw_flags;
+    uint32_t wire_budget_bps;
+    uint32_t total_wire_bps;
+    uint32_t estimated_bps;
+    uint32_t conflict_rejects;
+    int32_t last_error;
+    uint64_t telem_frames_sent;
+    uint64_t telem_dropped;
+} kc_usb2_sub_status;
+
+/* 16-byte control-EP snapshot poll request (KC_USB2_OP_SUB_POLL payload). */
+typedef struct {
+    uint32_t version;   /* KC_USB2_CTRL_VERSION */
+    uint32_t stream_id; /* kc_usb2_stream_id */
+    uint32_t flags;     /* Reserved (0 = binary) */
+    uint32_t reserved;
+} kc_usb2_sub_poll_req;
+
+/* 24-byte control-EP snapshot poll reply header (payload_bytes follow). */
+typedef struct {
+    uint32_t version;
+    uint32_t stream_id;
+    uint32_t valid;
+    uint32_t payload_bytes;
+    uint64_t timestamp_us;
+} kc_usb2_sub_poll_rep;
+
+/* 88-byte aggregate bandwidth & backpressure telemetry (KC_USB2_OP_BW_STATUS reply). */
+typedef struct {
+    uint32_t version;
+    uint32_t level;
+    uint32_t warn_flags;
+    uint32_t util_pct;
+    uint32_t wire_budget_bps;
+    uint32_t total_wire_bps;
+    uint32_t estimated_bps;
+    uint32_t iq_wire_bps;
+    uint32_t screen_wire_bps;
+    uint32_t telem_wire_bps;
+    uint32_t warn_seq;
+    uint32_t active_mask;
+    uint64_t iq_dropped;
+    uint64_t screen_dropped;
+    uint64_t telem_dropped;
+    uint64_t backpressure_events;
+    uint64_t warn_events_emitted;
+} kc_usb2_bw_status;
+
+/* 32-byte per-frame header on EP3 IN for telemetry, spectrum, receiver & events ('KTL1'). */
+typedef struct {
+    uint32_t magic;         /* KC_USB2_TELEM_FRAME_MAGIC ('KTL1') */
+    uint32_t seq;           /* Monotonic telemetry frame sequence */
+    uint64_t timestamp_us;  /* Monotonic device timestamp in microseconds */
+    uint16_t stream_id;     /* kc_usb2_stream_id */
+    uint8_t format;         /* kc_usb2_telem_format */
+    uint8_t flags;          /* KC_USB2_TELEM_FLAG_* */
+    uint32_t payload_bytes; /* Exact payload bytes (excludes 4-byte pad) */
+    uint32_t dropped_total; /* Cumulative telemetry drops */
+    uint32_t detail;        /* Subtype (event_type for STREAM_EVENTS) or 0 */
+} kc_usb2_telem_frame_hdr;
+
+/* 40-byte BARO/environment payload (KC_USB2_STREAM_BARO). */
+typedef struct {
+    uint32_t valid_mask; /* bit0=baro+env, bit1=cpu, bit2=rfic, bit3=rf_board */
+    int32_t pressure_pa;
+    int32_t altitude_cm;
+    int32_t env_temp_mc;
+    int32_t cpu_temp_mc;
+    int32_t rfic_temp_mc;
+    int32_t rf_board_mc;
+    uint32_t age_ms;
+    uint64_t sampled_us;
+} kc_usb2_baro_sample;
+
+/* 64-byte ATTITUDE/IMU payload (KC_USB2_STREAM_ATTITUDE). */
+typedef struct {
+    uint32_t flags;
+    uint32_t imu_age_ms;
+    uint32_t mag_age_ms;
+    int32_t pitch_mdeg;
+    int32_t roll_mdeg;
+    int32_t yaw_mdeg;
+    int32_t heading_mdeg;
+    int32_t accel_mg[3];
+    int32_t gyro_mdps[3];
+    int32_t mag_nut[3];
+} kc_usb2_attitude_sample;
+
+/* 48-byte HW GPS payload (KC_USB2_STREAM_GPS). */
+typedef struct {
+    uint8_t supported;
+    uint8_t enabled;
+    uint8_t active;
+    uint8_t paused_reason;
+    uint8_t fix_mode;
+    uint8_t satellites;
+    uint8_t flags;
+    uint8_t raw_status;
+    int32_t lat_e7;
+    int32_t lon_e7;
+    int32_t alt_cm;
+    uint32_t speed_cms;
+    uint32_t utc_seconds;
+    uint32_t updates;
+    uint16_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint8_t reserved0;
+    uint64_t reserved1;
+} kc_usb2_gps_sample;
+
+/* 32-byte POWER/battery payload (KC_USB2_STREAM_POWER). */
+typedef struct {
+    uint8_t battery_valid;
+    uint8_t battery_pct;
+    uint8_t external_power;
+    uint8_t power_level;
+    uint16_t battery_mv;
+    uint16_t dc_mv;
+    uint16_t usb_mv;
+    uint16_t cpu_util_pct_x10;
+    uint32_t cpu_freq_khz;
+    uint32_t online_cores;
+    uint32_t status_flags;
+    uint64_t reserved;
+} kc_usb2_power_sample;
+
+/* 48-byte SPECTRUM header (followed by bin_count int16_t values in 0.01 dBm). */
+typedef struct {
+    uint64_t start_freq_hz;
+    uint64_t stop_freq_hz;
+    uint64_t center_freq_hz;
+    uint32_t span_hz;
+    uint32_t rbw_hz;
+    uint32_t sweep_seq;
+    uint16_t bin_count;
+    uint8_t rx_port;
+    uint8_t flags; /* bit0=valid_rf, bit1=overload, bit2=iq_derived */
+    int16_t peak_dbm_x100;
+    int16_t noise_dbm_x100;
+    uint32_t peak_bin;
+} kc_usb2_spectrum_sample_hdr;
+
+/* 48-byte RECEIVER telemetry payload (KC_USB2_STREAM_RECEIVER). */
+typedef struct {
+    uint64_t center_freq_hz;
+    uint64_t demod_freq_hz;
+    uint32_t span_hz;
+    uint32_t demod_bw_hz;
+    uint32_t sample_rate_hz;
+    uint8_t demod_mode;
+    uint8_t rx_port;
+    uint8_t att_db;
+    uint8_t amp_on;
+    uint8_t if_gain_db;
+    uint8_t squelch_open;
+    uint8_t field_valid;
+    uint8_t flags; /* bit0=rx_running, bit1=stereo_locked, bit2=overload, bit3=iq_derived */
+    int16_t field_dbm_x100;
+    int16_t rssi_dbm_x100;
+    uint32_t frame_count;
+    uint32_t reserved;
+} kc_usb2_receiver_sample;
+
+/* 48-byte SYSTEM/BANDWIDTH/MODE event payload (KC_USB2_STREAM_EVENTS). */
+typedef struct {
+    uint32_t event_type;
+    uint32_t mode;
+    uint32_t bw_level;
+    uint32_t warn_flags;
+    uint32_t total_wire_bps;
+    uint32_t wire_budget_bps;
+    uint32_t estimated_bps;
+    uint32_t detail_code;
+    uint64_t dropped_total;
+    uint64_t event_seq;
+} kc_usb2_event_payload;
+
 _Static_assert(sizeof(kc_usb2_ctrl_hdr) == 24u, "kc_usb2_ctrl_hdr must be 24 bytes");
 _Static_assert(sizeof(kc_usb2_iq_config) == 48u, "kc_usb2_iq_config must be 48 bytes");
 _Static_assert(sizeof(kc_usb2_iq_tune) == 32u, "kc_usb2_iq_tune must be 32 bytes");
@@ -580,6 +922,22 @@ _Static_assert(sizeof(kc_usb2_net_flow_rep) == 24u, "kc_usb2_net_flow_rep must b
 _Static_assert(sizeof(kc_usb2_net_finish_req) == 32u, "kc_usb2_net_finish_req must be 32 bytes");
 _Static_assert(sizeof(kc_usb2_net_status) == 64u, "kc_usb2_net_status must be 64 bytes");
 _Static_assert(sizeof(kc_usb2_net_ipc_hdr) == 16u, "kc_usb2_net_ipc_hdr must be 16 bytes");
+_Static_assert(sizeof(kc_usb2_mode_req) == 16u, "kc_usb2_mode_req must be 16 bytes");
+_Static_assert(sizeof(kc_usb2_mode_status) == 32u, "kc_usb2_mode_status must be 32 bytes");
+_Static_assert(sizeof(kc_usb2_sub_req) == 64u, "kc_usb2_sub_req must be 64 bytes");
+_Static_assert(sizeof(kc_usb2_sub_status) == 64u, "kc_usb2_sub_status must be 64 bytes");
+_Static_assert(sizeof(kc_usb2_sub_poll_req) == 16u, "kc_usb2_sub_poll_req must be 16 bytes");
+_Static_assert(sizeof(kc_usb2_sub_poll_rep) == 24u, "kc_usb2_sub_poll_rep must be 24 bytes");
+_Static_assert(sizeof(kc_usb2_bw_status) == 88u, "kc_usb2_bw_status must be 88 bytes");
+_Static_assert(sizeof(kc_usb2_telem_frame_hdr) == 32u, "kc_usb2_telem_frame_hdr must be 32 bytes");
+_Static_assert(sizeof(kc_usb2_baro_sample) == 40u, "kc_usb2_baro_sample must be 40 bytes");
+_Static_assert(sizeof(kc_usb2_attitude_sample) == 64u, "kc_usb2_attitude_sample must be 64 bytes");
+_Static_assert(sizeof(kc_usb2_gps_sample) == 48u, "kc_usb2_gps_sample must be 48 bytes");
+_Static_assert(sizeof(kc_usb2_power_sample) == 32u, "kc_usb2_power_sample must be 32 bytes");
+_Static_assert(sizeof(kc_usb2_spectrum_sample_hdr) == 48u,
+               "kc_usb2_spectrum_sample_hdr must be 48 bytes");
+_Static_assert(sizeof(kc_usb2_receiver_sample) == 48u, "kc_usb2_receiver_sample must be 48 bytes");
+_Static_assert(sizeof(kc_usb2_event_payload) == 48u, "kc_usb2_event_payload must be 48 bytes");
 
 #ifdef __cplusplus
 }

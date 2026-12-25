@@ -326,6 +326,7 @@ object KtosUsb2Codec {
                 0
             }
             KtosIqCodec.BLOCK_BP -> decodeBlockBpKotlin(src, srcOffset, srcLen, dst, sampleCount)
+            KtosIqCodec.PCM16 -> KtosUsb2Protocol.ERR_ENOTSUP
         }
     }
 

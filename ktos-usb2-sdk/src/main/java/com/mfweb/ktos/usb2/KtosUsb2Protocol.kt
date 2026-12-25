@@ -36,11 +36,17 @@ object KtosUsb2Protocol {
     const val KEEPALIVE_TIMEOUT_MS = 3000L
     const val KEEPALIVE_INTERVAL_MS = 1000L
 
-    // Dedicated IQ & Screen Bulk IN framing (EP3 IN)
+    // Dedicated IQ, Demod, Screen & Telemetry Bulk IN framing (EP3 IN)
     const val IQ_FRAME_MAGIC = 0x3151494B // 'KIQ1'
+    const val DEMOD_FRAME_MAGIC = 0x314D444B // 'KDM1'
     const val SCREEN_FRAME_MAGIC = 0x3143534B // 'KSC1'
+    const val TELEM_FRAME_MAGIC = 0x314C544B // 'KTL1'
     const val IQ_FRAME_HDR_BYTES = 32
+    const val DEMOD_FRAME_HDR_BYTES = 32
     const val SCREEN_CHUNK_HDR_BYTES = 32
+    const val TELEM_FRAME_HDR_BYTES = 32
+    const val TELEM_MAX_PAYLOAD = 4096
+    const val SPECTRUM_MAX_BINS = 800
     const val SCREEN_WIDTH = 800
     const val SCREEN_HEIGHT = 480
     const val SCREEN_FB_BYTES = SCREEN_WIDTH * SCREEN_HEIGHT * 2
@@ -69,6 +75,20 @@ object KtosUsb2Protocol {
     const val NET_FLOW_REP_BYTES = 24
     const val NET_FINISH_REQ_BYTES = 32
     const val NET_STATUS_BYTES = 64
+    const val MODE_REQ_BYTES = 16
+    const val MODE_STATUS_BYTES = 32
+    const val SUB_REQ_BYTES = 64
+    const val SUB_STATUS_BYTES = 64
+    const val SUB_POLL_REQ_BYTES = 16
+    const val SUB_POLL_REP_BYTES = 24
+    const val BW_STATUS_BYTES = 88
+    const val BARO_SAMPLE_BYTES = 40
+    const val ATTITUDE_SAMPLE_BYTES = 64
+    const val GPS_SAMPLE_BYTES = 48
+    const val POWER_SAMPLE_BYTES = 32
+    const val SPECTRUM_SAMPLE_HDR_BYTES = 48
+    const val RECEIVER_SAMPLE_BYTES = 48
+    const val EVENT_PAYLOAD_BYTES = 48
 
     // USB2 shared network relay limits
     const val NET_HOST_TIMEOUT_MS = 4000L
@@ -82,6 +102,8 @@ object KtosUsb2Protocol {
 
     // Safety bandwidth budget (reserving >40% headroom below 42.4 MB/s USB 2.0 HS ceiling)
     const val WIRE_BUDGET_BPS = 25_000_000
+    const val BW_WARN_PCT = 80
+    const val BW_CRIT_PCT = 95
     const val IQ_MIN_RATE_HZ = 2_500
     const val IQ_MAX_RATE_CS16_HZ = 6_000_000
     const val IQ_MAX_RATE_BP_WIDE_HZ = 6_000_000
@@ -96,6 +118,10 @@ object KtosUsb2Protocol {
     const val OP_IQ_STOP = 0x11
     const val OP_IQ_STATUS = 0x12
     const val OP_IQ_TUNE = 0x13
+    const val OP_DEMOD_START = 0x20
+    const val OP_DEMOD_STOP = 0x21
+    const val OP_DEMOD_STATUS = 0x22
+    const val OP_DEMOD_PULL = 0x23
     const val OP_SCREEN_START = 0x30
     const val OP_SCREEN_STOP = 0x31
     const val OP_SCREEN_STATUS = 0x32
@@ -108,6 +134,49 @@ object KtosUsb2Protocol {
     const val OP_NET_RESP_DATA = 0x43
     const val OP_NET_FINISH = 0x44
     const val OP_NET_STATUS = 0x45
+    const val OP_MODE_SET = 0x50
+    const val OP_MODE_GET = 0x51
+    const val OP_SUB_SET = 0x52
+    const val OP_SUB_STATUS = 0x53
+    const val OP_SUB_POLL = 0x54
+    const val OP_BW_STATUS = 0x55
+
+    // USB2 operating mode & subscription masks/flags (Issues #70 & #58)
+    const val MODE_REQ_KEEP_BG_SUBS = 1 shl 0
+
+    const val MODE_FLAG_UI_LOCKED = 1 shl 0
+    const val MODE_FLAG_FULLSCREEN = 1 shl 1
+    const val MODE_FLAG_LOCAL_ESCAPED = 1 shl 2
+    const val MODE_FLAG_BW_WARNING = 1 shl 3
+    const val MODE_FLAG_BW_CRITICAL = 1 shl 4
+
+    const val STREAM_COUNT = 10
+    const val BG_TELEM_MASK =
+        (1 shl 1) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 9)
+    const val SCREEN_MIRROR_ALLOWED_MASK = (1 shl 0) or BG_TELEM_MASK
+    const val PURE_DATA_ALLOWED_MASK =
+        BG_TELEM_MASK or (1 shl 5) or (1 shl 6) or (1 shl 7) or (1 shl 8)
+    const val BACKEND_TELEM_MASK =
+        (1 shl 1) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 7) or (1 shl 8)
+
+    const val BW_FLAG_HIGH_UTIL = 1 shl 0
+    const val BW_FLAG_OVER_BUDGET = 1 shl 1
+    const val BW_FLAG_EST_EXCEEDED = 1 shl 2
+    const val BW_FLAG_DROPS = 1 shl 3
+    const val BW_FLAG_BACKPRESSURE = 1 shl 4
+
+    const val TELEM_FMT_BINARY = 0
+    const val TELEM_FMT_JSON = 1
+
+    const val TELEM_FLAG_DISCONTINUITY = 1 shl 0
+    const val TELEM_FLAG_PADDED4 = 1 shl 3
+    const val TELEM_FLAG_BW_WARNING = 1 shl 4
+
+    // Demod PCM frame flags (kc_usb2_demod_frame_hdr.flags)
+    const val DEMOD_FLAG_SQUELCH_OPEN = 1 shl 1
+    const val DEMOD_FLAG_STEREO_LOCKED = 1 shl 2
+    const val DEMOD_FLAG_MUTED = 1 shl 4
+    const val DEMOD_FLAG_STEREO_ACTIVE = 1 shl 5
 
     // USB2 shared network actions / states / flags
     const val NET_ACT_NONE = 0
@@ -182,6 +251,7 @@ object KtosUsb2Protocol {
     const val IMAGE_OP_APP_REMOVE = 9
 
     // Standard Linux errno codes returned negated by firmware (and sent back in OP_NET_FINISH)
+    const val ERR_EPERM = -1
     const val ERR_ENOENT = -2
     const val ERR_EIO = -5
     const val ERR_EAGAIN = -11
@@ -904,8 +974,514 @@ object KtosUsb2Protocol {
         return sb.toString()
     }
 
+    fun encodeModeReq(mode: KtosUsb2Mode, keepBgSubs: Boolean = false): ByteArray {
+        val bb = ByteBuffer.allocate(MODE_REQ_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(CTRL_VERSION)
+        bb.putInt(mode.code)
+        bb.putInt(if (keepBgSubs) MODE_REQ_KEEP_BG_SUBS else 0)
+        bb.putInt(0) // reserved
+        return bb.array()
+    }
+
+    fun decodeModeStatus(payload: ByteArray): KtosUsb2ModeStatus {
+        if (payload.size < MODE_STATUS_BYTES) {
+            throw KtosProtocolException("Short mode status payload (${payload.size} B)")
+        }
+        val bb = ByteBuffer.wrap(payload, 0, MODE_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val version = bb.int
+        val mode = KtosUsb2Mode.fromCode(bb.int)
+        val flags = bb.int
+        val activeMask = bb.int
+        val allowedMask = bb.int
+        val conflictRejects = bb.int
+        val modeEpoch = bb.int.toLong() and 0xFFFFFFFFL
+        val lastError = bb.int
+        return KtosUsb2ModeStatus(
+            version = version,
+            mode = mode,
+            flags = flags,
+            activeMask = activeMask,
+            allowedMask = allowedMask,
+            conflictRejects = conflictRejects,
+            modeEpoch = modeEpoch,
+            lastError = lastError
+        )
+    }
+
+    fun encodeSubReq(
+        action: KtosUsb2SubAction,
+        stream: KtosUsb2Stream = KtosUsb2Stream.SCREEN,
+        rateHz: Int = 0,
+        freqHz: Long = 0L,
+        param0: Int = 0,
+        param1: Int = 0,
+        param2: Int = 0,
+        param3: Int = 0,
+        flags: Int = 0
+    ): ByteArray {
+        val bb = ByteBuffer.allocate(SUB_REQ_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(CTRL_VERSION) // 0
+        bb.putInt(action.code)  // 4
+        bb.putInt(stream.id)    // 8
+        bb.putInt(rateHz)       // 12
+        bb.putLong(freqHz)      // 16
+        bb.putInt(param0)       // 24
+        bb.putInt(param1)       // 28
+        bb.putInt(param2)       // 32
+        bb.putInt(param3)       // 36
+        bb.putInt(flags)        // 40
+        bb.putInt(0)            // 44 reserved0
+        bb.putLong(0L)          // 48 reserved1
+        bb.putLong(0L)          // 56 reserved2
+        return bb.array()
+    }
+
+    fun encodeSubReq(action: KtosUsb2SubAction, cfg: KtosUsb2SubConfig): ByteArray = encodeSubReq(
+        action = action,
+        stream = cfg.stream,
+        rateHz = cfg.rateHz,
+        freqHz = cfg.freqHz,
+        param0 = cfg.param0,
+        param1 = cfg.param1,
+        param2 = cfg.param2,
+        param3 = cfg.param3,
+        flags = cfg.flags
+    )
+
+    fun decodeSubStatus(payload: ByteArray): KtosUsb2SubStatus {
+        if (payload.size < SUB_STATUS_BYTES) {
+            throw KtosProtocolException("Short sub status payload (${payload.size} B)")
+        }
+        val bb = ByteBuffer.wrap(payload, 0, SUB_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val version = bb.int
+        val mode = KtosUsb2Mode.fromCode(bb.int)
+        val modeFlags = bb.int
+        val activeMask = bb.int
+        val allowedMask = bb.int
+        val bwLevel = KtosUsb2BwLevel.fromCode(bb.int)
+        val bwFlags = bb.int
+        val wireBudgetBps = bb.int
+        val totalWireBps = bb.int
+        val estimatedBps = bb.int
+        val conflictRejects = bb.int
+        val lastError = bb.int
+        val telemFramesSent = bb.long
+        val telemDropped = bb.long
+        return KtosUsb2SubStatus(
+            version = version,
+            mode = mode,
+            modeFlags = modeFlags,
+            activeMask = activeMask,
+            allowedMask = allowedMask,
+            bwLevel = bwLevel,
+            bwFlags = bwFlags,
+            wireBudgetBps = wireBudgetBps,
+            totalWireBps = totalWireBps,
+            estimatedBps = estimatedBps,
+            conflictRejects = conflictRejects,
+            lastError = lastError,
+            telemFramesSent = telemFramesSent,
+            telemDropped = telemDropped
+        )
+    }
+
+    fun encodeSubPollReq(stream: KtosUsb2Stream, flags: Int = 0): ByteArray {
+        val bb = ByteBuffer.allocate(SUB_POLL_REQ_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(CTRL_VERSION)
+        bb.putInt(stream.id)
+        bb.putInt(flags)
+        bb.putInt(0) // reserved
+        return bb.array()
+    }
+
+    fun decodeSubPollReply(payload: ByteArray): KtosUsb2SubPollResult {
+        if (payload.size < SUB_POLL_REP_BYTES) {
+            throw KtosProtocolException("Short OP_SUB_POLL reply (${payload.size} B)")
+        }
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val version = bb.int
+        val streamId = bb.int
+        val valid = bb.int != 0
+        val payloadBytes = bb.int
+        val timestampUs = bb.long
+        val stream = KtosUsb2Stream.fromId(streamId)
+            ?: throw KtosProtocolException("Unknown stream_id=$streamId in OP_SUB_POLL reply")
+        if (payloadBytes < 0 || payload.size < SUB_POLL_REP_BYTES + payloadBytes) {
+            throw KtosProtocolException(
+                "Invalid OP_SUB_POLL payload_bytes=$payloadBytes total=${payload.size}"
+            )
+        }
+        val raw = if (valid && payloadBytes > 0) {
+            payload.copyOfRange(SUB_POLL_REP_BYTES, SUB_POLL_REP_BYTES + payloadBytes)
+        } else {
+            ByteArray(0)
+        }
+        return if (!valid || raw.isEmpty()) {
+            KtosUsb2SubPollResult(version, stream, valid, timestampUs, payloadBytes, raw)
+        } else {
+            KtosUsb2SubPollResult(
+                version = version,
+                stream = stream,
+                valid = true,
+                timestampUs = timestampUs,
+                payloadBytes = payloadBytes,
+                rawPayload = raw,
+                baro = if (stream == KtosUsb2Stream.BARO) decodeBaroSample(raw) else null,
+                attitude = if (stream == KtosUsb2Stream.ATTITUDE) decodeAttitudeSample(raw) else null,
+                gps = if (stream == KtosUsb2Stream.GPS) decodeGpsSample(raw) else null,
+                power = if (stream == KtosUsb2Stream.POWER) decodePowerSample(raw) else null,
+                spectrum = if (stream == KtosUsb2Stream.SPECTRUM) decodeSpectrumSample(raw) else null,
+                receiver = if (stream == KtosUsb2Stream.RECEIVER) decodeReceiverSample(raw) else null,
+                event = if (stream == KtosUsb2Stream.EVENTS) decodeUsb2Event(raw) else null
+            )
+        }
+    }
+
+    fun decodeBwStatus(payload: ByteArray): KtosUsb2BwStatus {
+        if (payload.size < BW_STATUS_BYTES) {
+            throw KtosProtocolException("Short OP_BW_STATUS payload (${payload.size} B)")
+        }
+        val bb = ByteBuffer.wrap(payload, 0, BW_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val version = bb.int
+        val level = KtosUsb2BwLevel.fromCode(bb.int)
+        val warnFlags = bb.int
+        val utilPct = bb.int
+        val wireBudgetBps = bb.int
+        val totalWireBps = bb.int
+        val estimatedBps = bb.int
+        val iqWireBps = bb.int
+        val screenWireBps = bb.int
+        val telemWireBps = bb.int
+        val warnSeq = bb.int.toLong() and 0xFFFFFFFFL
+        val activeMask = bb.int
+        val iqDropped = bb.long
+        val screenDropped = bb.long
+        val telemDropped = bb.long
+        val backpressureEvents = bb.long
+        val warnEventsEmitted = bb.long
+        return KtosUsb2BwStatus(
+            version = version,
+            level = level,
+            warnFlags = warnFlags,
+            utilPct = utilPct,
+            wireBudgetBps = wireBudgetBps,
+            totalWireBps = totalWireBps,
+            estimatedBps = estimatedBps,
+            iqWireBps = iqWireBps,
+            screenWireBps = screenWireBps,
+            telemWireBps = telemWireBps,
+            warnSeq = warnSeq,
+            activeMask = activeMask,
+            iqDropped = iqDropped,
+            screenDropped = screenDropped,
+            telemDropped = telemDropped,
+            backpressureEvents = backpressureEvents,
+            warnEventsEmitted = warnEventsEmitted
+        )
+    }
+
+    data class TelemFrameHeader(
+        val seq: Long,
+        val timestampUs: Long,
+        val stream: KtosUsb2Stream,
+        val format: Int,
+        val flags: Int,
+        val payloadBytes: Int,
+        val droppedTotal: Long,
+        val detail: Int
+    )
+
+    fun decodeTelemFrameHeader(buf: ByteBuffer, totalBytes: Int): TelemFrameHeader? {
+        if (totalBytes < TELEM_FRAME_HDR_BYTES) return null
+        buf.order(ByteOrder.LITTLE_ENDIAN)
+        if (buf.getInt(0) != TELEM_FRAME_MAGIC) return null
+        val seq = buf.getInt(4).toLong() and 0xFFFFFFFFL
+        val timestampUs = buf.getLong(8)
+        val streamId = buf.getShort(16).toInt() and 0xFFFF
+        val stream = KtosUsb2Stream.fromId(streamId) ?: return null
+        val format = buf.get(18).toInt() and 0xFF
+        val flags = buf.get(19).toInt() and 0xFF
+        val payloadBytes = buf.getInt(20)
+        val droppedTotal = buf.getInt(24).toLong() and 0xFFFFFFFFL
+        val detail = buf.getInt(28)
+        val pad = if ((flags and TELEM_FLAG_PADDED4) != 0) 4 else 0
+        if (payloadBytes < 0 || payloadBytes > TELEM_MAX_PAYLOAD ||
+            totalBytes < TELEM_FRAME_HDR_BYTES + payloadBytes + pad
+        ) {
+            return null
+        }
+        return TelemFrameHeader(
+            seq = seq,
+            timestampUs = timestampUs,
+            stream = stream,
+            format = format,
+            flags = flags,
+            payloadBytes = payloadBytes,
+            droppedTotal = droppedTotal,
+            detail = detail
+        )
+    }
+
+    data class DemodFrameHeader(
+        val seq: Long,
+        val centerFreqHz: Long,
+        val sampleRateHz: Int,
+        val frameCount: Int,
+        val demodMode: Int,
+        val channels: Int,
+        val flags: Int,
+        val stereoBlendPct: Int,
+        val fieldDbmX10: Int,
+        val payloadBytes: Int
+    )
+
+    fun decodeDemodFrameHeader(buf: ByteBuffer, totalBytes: Int): DemodFrameHeader? {
+        if (totalBytes < DEMOD_FRAME_HDR_BYTES) return null
+        buf.order(ByteOrder.LITTLE_ENDIAN)
+        if (buf.getInt(0) != DEMOD_FRAME_MAGIC) return null
+        val seq = buf.getInt(4).toLong() and 0xFFFFFFFFL
+        val centerFreqHz = buf.getLong(8)
+        val sampleRateHz = buf.getInt(16)
+        val frameCount = buf.getShort(20).toInt() and 0xFFFF
+        val demodMode = buf.get(22).toInt() and 0xFF
+        val channels = buf.get(23).toInt() and 0xFF
+        val flags = buf.get(24).toInt() and 0xFF
+        val stereoBlendPct = buf.get(25).toInt() and 0xFF
+        val fieldDbmX10 = buf.getShort(26).toInt()
+        val payloadBytes = buf.getInt(28)
+        val pad = if ((flags and FRAME_FLAG_PADDED4) != 0) 4 else 0
+        if (frameCount <= 0 || (channels != 1 && channels != 2) ||
+            payloadBytes != frameCount * channels * 2 ||
+            totalBytes < DEMOD_FRAME_HDR_BYTES + payloadBytes + pad
+        ) {
+            return null
+        }
+        return DemodFrameHeader(
+            seq = seq,
+            centerFreqHz = centerFreqHz,
+            sampleRateHz = sampleRateHz,
+            frameCount = frameCount,
+            demodMode = demodMode,
+            channels = channels,
+            flags = flags,
+            stereoBlendPct = stereoBlendPct,
+            fieldDbmX10 = fieldDbmX10,
+            payloadBytes = payloadBytes
+        )
+    }
+
+    fun decodeBaroSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosBaroSample? {
+        if (offset < 0 || len < BARO_SAMPLE_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, BARO_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        return KtosBaroSample(
+            validMask = bb.int,
+            pressurePa = bb.int,
+            altitudeCm = bb.int,
+            envTempMc = bb.int,
+            cpuTempMc = bb.int,
+            rficTempMc = bb.int,
+            rfBoardMc = bb.int,
+            ageMs = bb.int.toLong() and 0xFFFFFFFFL,
+            sampledUs = bb.long
+        )
+    }
+
+    fun decodeAttitudeSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosAttitudeSample? {
+        if (offset < 0 || len < ATTITUDE_SAMPLE_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, ATTITUDE_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val flags = bb.int
+        val imuAgeMs = bb.int.toLong() and 0xFFFFFFFFL
+        val magAgeMs = bb.int.toLong() and 0xFFFFFFFFL
+        val pitchMdeg = bb.int
+        val rollMdeg = bb.int
+        val yawMdeg = bb.int
+        val headingMdeg = bb.int
+        val accel = IntArray(3) { bb.int }
+        val gyro = IntArray(3) { bb.int }
+        val mag = IntArray(3) { bb.int }
+        return KtosAttitudeSample(
+            flags = flags,
+            imuAgeMs = imuAgeMs,
+            magAgeMs = magAgeMs,
+            pitchMdeg = pitchMdeg,
+            rollMdeg = rollMdeg,
+            yawMdeg = yawMdeg,
+            headingMdeg = headingMdeg,
+            accelMg = accel,
+            gyroMdps = gyro,
+            magNut = mag
+        )
+    }
+
+    fun decodeGpsSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosGpsSample? {
+        if (offset < 0 || len < GPS_SAMPLE_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, GPS_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val supported = bb.get().toInt() != 0
+        val enabled = bb.get().toInt() != 0
+        val active = bb.get().toInt() != 0
+        val pausedReason = bb.get().toInt() and 0xFF
+        val fixMode = bb.get().toInt() and 0xFF
+        val satellites = bb.get().toInt() and 0xFF
+        val flags = bb.get().toInt() and 0xFF
+        val rawStatus = bb.get().toInt() and 0xFF
+        val latE7 = bb.int
+        val lonE7 = bb.int
+        val altCm = bb.int
+        val speedCms = bb.int.toLong() and 0xFFFFFFFFL
+        val utcSeconds = bb.int.toLong() and 0xFFFFFFFFL
+        val updates = bb.int.toLong() and 0xFFFFFFFFL
+        val year = bb.short.toInt() and 0xFFFF
+        val month = bb.get().toInt() and 0xFF
+        val day = bb.get().toInt() and 0xFF
+        val hour = bb.get().toInt() and 0xFF
+        val minute = bb.get().toInt() and 0xFF
+        val second = bb.get().toInt() and 0xFF
+        return KtosGpsSample(
+            supported = supported,
+            enabled = enabled,
+            active = active,
+            pausedReason = pausedReason,
+            fixMode = fixMode,
+            satellites = satellites,
+            flags = flags,
+            rawStatus = rawStatus,
+            latE7 = latE7,
+            lonE7 = lonE7,
+            altCm = altCm,
+            speedCms = speedCms,
+            utcSeconds = utcSeconds,
+            updates = updates,
+            year = year,
+            month = month,
+            day = day,
+            hour = hour,
+            minute = minute,
+            second = second
+        )
+    }
+
+    fun decodePowerSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosPowerSample? {
+        if (offset < 0 || len < POWER_SAMPLE_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, POWER_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val batteryValid = bb.get().toInt() != 0
+        val batteryPct = bb.get().toInt() and 0xFF
+        val externalPower = bb.get().toInt() != 0
+        val powerLevel = bb.get().toInt() and 0xFF
+        val batteryMv = bb.short.toInt() and 0xFFFF
+        val dcMv = bb.short.toInt() and 0xFFFF
+        val usbMv = bb.short.toInt() and 0xFFFF
+        val cpuUtilPctX10 = bb.short.toInt() and 0xFFFF
+        val cpuFreqKhz = bb.int.toLong() and 0xFFFFFFFFL
+        val onlineCores = bb.int
+        val statusFlags = bb.int
+        return KtosPowerSample(
+            batteryValid = batteryValid,
+            batteryPct = batteryPct,
+            externalPower = externalPower,
+            powerLevel = powerLevel,
+            batteryMv = batteryMv,
+            dcMv = dcMv,
+            usbMv = usbMv,
+            cpuUtilPctX10 = cpuUtilPctX10,
+            cpuFreqKhz = cpuFreqKhz,
+            onlineCores = onlineCores,
+            statusFlags = statusFlags
+        )
+    }
+
+    fun decodeSpectrumSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosSpectrumSample? {
+        if (offset < 0 || len < SPECTRUM_SAMPLE_HDR_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, len).order(ByteOrder.LITTLE_ENDIAN)
+        val startFreqHz = bb.long
+        val stopFreqHz = bb.long
+        val centerFreqHz = bb.long
+        val spanHz = bb.int.toLong() and 0xFFFFFFFFL
+        val rbwHz = bb.int.toLong() and 0xFFFFFFFFL
+        val sweepSeq = bb.int.toLong() and 0xFFFFFFFFL
+        val binCount = bb.short.toInt() and 0xFFFF
+        val rxPort = bb.get().toInt() and 0xFF
+        val flags = bb.get().toInt() and 0xFF
+        val peakDbmX100 = bb.short.toInt()
+        val noiseDbmX100 = bb.short.toInt()
+        val peakBin = bb.int
+        if (binCount > SPECTRUM_MAX_BINS || len < SPECTRUM_SAMPLE_HDR_BYTES + binCount * 2) return null
+        val bins = ShortArray(binCount) { bb.short }
+        return KtosSpectrumSample(
+            startFreqHz = startFreqHz,
+            stopFreqHz = stopFreqHz,
+            centerFreqHz = centerFreqHz,
+            spanHz = spanHz,
+            rbwHz = rbwHz,
+            sweepSeq = sweepSeq,
+            binCount = binCount,
+            rxPort = rxPort,
+            flags = flags,
+            peakDbmX100 = peakDbmX100,
+            noiseDbmX100 = noiseDbmX100,
+            peakBin = peakBin,
+            levelsDbmX100 = bins
+        )
+    }
+
+    fun decodeReceiverSample(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosReceiverSample? {
+        if (offset < 0 || len < RECEIVER_SAMPLE_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, RECEIVER_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val centerFreqHz = bb.long
+        val demodFreqHz = bb.long
+        val spanHz = bb.int.toLong() and 0xFFFFFFFFL
+        val demodBwHz = bb.int.toLong() and 0xFFFFFFFFL
+        val sampleRateHz = bb.int.toLong() and 0xFFFFFFFFL
+        val demodMode = bb.get().toInt() and 0xFF
+        val rxPort = bb.get().toInt() and 0xFF
+        val attDb = bb.get().toInt() and 0xFF
+        val ampOn = bb.get().toInt() != 0
+        val ifGainDb = bb.get().toInt() and 0xFF
+        val squelchOpen = bb.get().toInt() != 0
+        val fieldValid = bb.get().toInt() != 0
+        val flags = bb.get().toInt() and 0xFF
+        val fieldDbmX100 = bb.short.toInt()
+        val rssiDbmX100 = bb.short.toInt()
+        val frameCount = bb.int.toLong() and 0xFFFFFFFFL
+        return KtosReceiverSample(
+            centerFreqHz = centerFreqHz,
+            demodFreqHz = demodFreqHz,
+            spanHz = spanHz,
+            demodBwHz = demodBwHz,
+            sampleRateHz = sampleRateHz,
+            demodMode = demodMode,
+            rxPort = rxPort,
+            attDb = attDb,
+            ampOn = ampOn,
+            ifGainDb = ifGainDb,
+            squelchOpen = squelchOpen,
+            fieldValid = fieldValid,
+            flags = flags,
+            fieldDbmX100 = fieldDbmX100,
+            rssiDbmX100 = rssiDbmX100,
+            frameCount = frameCount
+        )
+    }
+
+    fun decodeUsb2Event(payload: ByteArray, offset: Int = 0, len: Int = payload.size - offset): KtosUsb2Event? {
+        if (offset < 0 || len < EVENT_PAYLOAD_BYTES || offset + len > payload.size) return null
+        val bb = ByteBuffer.wrap(payload, offset, EVENT_PAYLOAD_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        return KtosUsb2Event(
+            eventType = KtosUsb2EventType.fromCode(bb.int),
+            mode = KtosUsb2Mode.fromCode(bb.int),
+            bwLevel = KtosUsb2BwLevel.fromCode(bb.int),
+            warnFlags = bb.int,
+            totalWireBps = bb.int,
+            wireBudgetBps = bb.int,
+            estimatedBps = bb.int,
+            detailCode = bb.int,
+            droppedTotal = bb.long,
+            eventSeq = bb.long
+        )
+    }
+
     fun errnoName(code: Int): String = when (code) {
         0 -> "OK"
+        ERR_EPERM -> "EPERM"
         ERR_ENOENT -> "ENOENT"
         ERR_EIO -> "EIO"
         ERR_EAGAIN -> "EAGAIN"
