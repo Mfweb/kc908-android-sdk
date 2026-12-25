@@ -19,7 +19,7 @@ Standalone Android Host (OTG) library (AAR) for communicating with a **KC908** r
 |---|---|
 | Gradle module | `:ktos-usb2-sdk` |
 | Namespace | `com.mfweb.ktos.usb2` |
-| Maven coordinates | `com.mfweb.ktos:ktos-usb2-sdk:1.0.0` |
+| Maven coordinates | `com.mfweb.ktos:ktos-usb2-sdk:1.1.0` |
 | Android API levels | `minSdk 26`, `compileSdk 34` |
 | Native ABIs | `arm64-v8a`, `armeabi-v7a` (`libktos_usb2_jni.so`) |
 | Runtime dependencies | None (Android framework + Kotlin/Java standard library only; declares `android.permission.INTERNET` for the optional USB2 network relay bridge) |
@@ -107,7 +107,7 @@ KtosUsb2Client.open(usbManager, device).use { client ->
 
 Outputs:
 - Release AAR: `ktos-usb2-sdk/build/outputs/aar/ktos-usb2-sdk-release.aar`
-- Maven Local: `~/.m2/repository/com/mfweb/ktos/ktos-usb2-sdk/1.0.0/`
+- Maven Local: `~/.m2/repository/com/mfweb/ktos/ktos-usb2-sdk/1.1.0/`
 
 ## Integrating Into an App
 
@@ -117,7 +117,7 @@ Add `mavenLocal()` (or your Maven repository) in `settings.gradle.kts`, then dec
 
 ```kotlin
 dependencies {
-    implementation("com.mfweb.ktos:ktos-usb2-sdk:1.0.0")
+    implementation("com.mfweb.ktos:ktos-usb2-sdk:1.1.0")
 }
 ```
 

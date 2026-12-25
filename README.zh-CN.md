@@ -19,7 +19,7 @@
 |---|---|
 | Gradle 模块 | `:ktos-usb2-sdk` |
 | Namespace | `com.mfweb.ktos.usb2` |
-| Maven 坐标 | `com.mfweb.ktos:ktos-usb2-sdk:1.0.0` |
+| Maven 坐标 | `com.mfweb.ktos:ktos-usb2-sdk:1.1.0` |
 | Android API 级别 | `minSdk 26`、`compileSdk 34` |
 | 原生 ABI | `arm64-v8a`、`armeabi-v7a`（`libktos_usb2_jni.so`） |
 | 运行时依赖 | 零第三方依赖（仅依赖 Android 系统框架与 Kotlin/Java 标准库；为支持可选的 USB2 共享网络桥在清单中声明了 `android.permission.INTERNET`） |
@@ -107,7 +107,7 @@ KtosUsb2Client.open(usbManager, device).use { client ->
 
 输出产物：
 - Release AAR：`ktos-usb2-sdk/build/outputs/aar/ktos-usb2-sdk-release.aar`
-- Maven Local：`~/.m2/repository/com/mfweb/ktos/ktos-usb2-sdk/1.0.0/`
+- Maven Local：`~/.m2/repository/com/mfweb/ktos/ktos-usb2-sdk/1.1.0/`
 
 ## 在应用项目中接入
 
@@ -117,7 +117,7 @@ KtosUsb2Client.open(usbManager, device).use { client ->
 
 ```kotlin
 dependencies {
-    implementation("com.mfweb.ktos:ktos-usb2-sdk:1.0.0")
+    implementation("com.mfweb.ktos:ktos-usb2-sdk:1.1.0")
 }
 ```
 

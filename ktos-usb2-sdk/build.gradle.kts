@@ -15,7 +15,7 @@ plugins {
 }
 
 group = providers.gradleProperty("ktos.sdk.group").orElse("com.mfweb.ktos").get()
-version = providers.gradleProperty("ktos.sdk.version").orElse("1.0.0").get()
+version = providers.gradleProperty("ktos.sdk.version").orElse("1.1.0").get()
 
 android {
     namespace = "com.mfweb.ktos.usb2"
