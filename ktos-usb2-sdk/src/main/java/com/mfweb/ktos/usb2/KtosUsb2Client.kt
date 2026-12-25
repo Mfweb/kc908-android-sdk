@@ -60,8 +60,56 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
     @Volatile
     private var netBridge: KtosUsb2NetBridge? = null
 
+    @Volatile
+    private var subscriptionsSupportedCached = false
+
+    @Volatile
+    private var pureDataSupportedCached = false
+
+    @Volatile
+    private var cachedUsb2Mode: KtosUsb2Mode = KtosUsb2Mode.SCREEN_MIRROR
+
+    @Volatile
+    private var cachedModeFlags: Int = 0
+
+    @Volatile
+    private var cachedModeEpoch: Long = 0L
+
+    @Volatile
+    private var cachedSubMask: Int = 0
+
+    private val escapeNotified = AtomicBoolean(false)
+
+    @Volatile
+    private var minLiveModeEventSeq: Long = 0L
+
+    @Volatile
+    private var telemListener: ((KtosUsb2TelemFrame) -> Unit)? = null
+
+    @Volatile
+    private var telemErrorListener: ((Throwable) -> Unit)? = null
+
+    @Volatile
+    private var eventListener: ((KtosUsb2Event) -> Unit)? = null
+
+    @Volatile
+    private var modeChangedListener: ((KtosUsb2ModeStatus) -> Unit)? = null
+
     val isScreenMirrorActive: Boolean get() = screenActive.get()
+    val isIqStreamActive: Boolean get() = iqActive.get()
     val isNetworkBridgeActive: Boolean get() = netBridge?.isRunning == true
+    val isSubscriptionsSupported: Boolean get() = subscriptionsSupportedCached
+    val isPureDataSupported: Boolean get() = pureDataSupportedCached
+    val currentUsb2Mode: KtosUsb2Mode get() = cachedUsb2Mode
+    val activeSubscriptionMask: Int get() = cachedSubMask
+
+    // Live Telemetry stream accumulators ('KTL1')
+    private val telemFrames = AtomicLong(0L)
+    private val telemSeqGaps = AtomicLong(0L)
+    private val telemDecodeErrors = AtomicLong(0L)
+    private val telemWireBytes = AtomicLong(0L)
+    private val telemLastTimestampUs = AtomicLong(0L)
+    private val telemPerStreamCounts = Array(KtosUsb2Protocol.STREAM_COUNT) { AtomicLong(0L) }
 
     // Live IQ stream telemetry accumulators
     private val iqStartNs = AtomicLong(0L)
@@ -121,6 +169,30 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         val iq = json.optJSONObject("iq") ?: JSONObject()
         val scr = json.optJSONObject("screen") ?: JSONObject()
         val net = json.optJSONObject("net") ?: JSONObject()
+        val bw = json.optJSONObject("bw") ?: JSONObject()
+        val subsSupported = json.optBoolean("subscriptions", false)
+        val pureSupported = json.optBoolean("pure_data", false)
+        val usb2Mode = KtosUsb2Mode.fromCode(json.optInt("mode", KtosUsb2Mode.SCREEN_MIRROR.code))
+        val usb2ModeFlags = json.optInt("mode_flags", 0)
+        val activeMask = json.optInt("active_mask", 0)
+        val allowedMask = json.optInt(
+            "allowed_mask",
+            if (usb2Mode == KtosUsb2Mode.PURE_DATA) KtosUsb2Protocol.PURE_DATA_ALLOWED_MASK
+            else KtosUsb2Protocol.SCREEN_MIRROR_ALLOWED_MASK
+        )
+        val prevMode = cachedUsb2Mode
+        subscriptionsSupportedCached = subsSupported
+        pureDataSupportedCached = pureSupported
+        cachedUsb2Mode = usb2Mode
+        cachedModeFlags = usb2ModeFlags
+        cachedSubMask = activeMask
+        if (usb2Mode == KtosUsb2Mode.PURE_DATA) {
+            escapeNotified.set(false)
+        } else if ((usb2ModeFlags and KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED) != 0 &&
+            prevMode != KtosUsb2Mode.PURE_DATA
+        ) {
+            escapeNotified.set(true)
+        }
         return KtosPingInfo(
             ok = json.optBoolean("ok", false),
             protocol = json.optString("protocol", "KTOS-USB2"),
@@ -147,7 +219,20 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
             screenFramesDropped = scr.optLong("frames_dropped", 0L),
             netBridgeSupported = json.optBoolean("net_bridge", false),
             netHostOnline = net.optInt("host_online", 0) != 0,
-            netActiveReqId = net.optInt("active_req_id", 0)
+            netActiveReqId = net.optInt("active_req_id", 0),
+            demodOutputSupported = json.optBoolean("demod_output", false),
+            subscriptionsSupported = subsSupported,
+            pureDataSupported = pureSupported,
+            usb2Mode = usb2Mode,
+            usb2ModeFlags = usb2ModeFlags,
+            activeSubMask = activeMask,
+            allowedSubMask = allowedMask,
+            conflictRejects = json.optInt("conflict_rejects", 0),
+            bwLevel = KtosUsb2BwLevel.fromCode(bw.optInt("level", 0)),
+            bwWarnFlags = bw.optInt("warn_flags", 0),
+            bwUtilPct = bw.optInt("util_pct", 0),
+            bwTotalWireBps = bw.optInt("total_wire_bps", 0),
+            bwEstimatedBps = bw.optInt("estimated_bps", 0)
         )
     }
 
@@ -669,10 +754,12 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
             iqStartNs.set(System.nanoTime())
             iqActive.set(true)
+            cachedSubMask = cachedSubMask or KtosUsb2Stream.IQ.bit
             try {
                 startKeepalive()
             } catch (t: Throwable) {
                 iqActive.set(false)
+                cachedSubMask = cachedSubMask and KtosUsb2Stream.IQ.bit.inv()
                 streamGen.incrementAndGet()
                 transport.stopIqReader()
                 try {
@@ -708,6 +795,7 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         synchronized(streamLock) {
             streamGen.incrementAndGet()
             iqActive.set(false)
+            cachedSubMask = cachedSubMask and KtosUsb2Stream.IQ.bit.inv()
             stopKeepaliveIfIdle()
             transport.stopIqReader()
             val rep = transport.rpc(KtosUsb2Protocol.OP_IQ_STOP)
@@ -814,10 +902,12 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
             screenStartNs.set(System.nanoTime())
             screenActive.set(true)
+            cachedSubMask = cachedSubMask or KtosUsb2Stream.SCREEN.bit
             try {
                 startKeepalive()
             } catch (t: Throwable) {
                 screenActive.set(false)
+                cachedSubMask = cachedSubMask and KtosUsb2Stream.SCREEN.bit.inv()
                 streamGen.incrementAndGet()
                 transport.stopScreenReader()
                 try {
@@ -846,6 +936,7 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         synchronized(streamLock) {
             streamGen.incrementAndGet()
             screenActive.set(false)
+            cachedSubMask = cachedSubMask and KtosUsb2Stream.SCREEN.bit.inv()
             stopKeepaliveIfIdle()
             transport.stopScreenReader()
             val rep = transport.rpc(KtosUsb2Protocol.OP_SCREEN_STOP)
@@ -942,6 +1033,425 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
     fun sendPtt(pressed: Boolean) =
         sendKey(KtosKeyAction.PTT, 0, if (pressed) 1 else 0, false)
+
+    // =========================================================================
+    // 9. USB2 Operating Mode, Unified Subscriptions & Bandwidth Monitoring
+    //    (KTOS V1.7.0+ — Issues #70 & #58)
+    // =========================================================================
+
+    /** Register a callback for incoming EP3 `'KTL1'` telemetry / spectrum / receiver / event frames. */
+    fun setTelemetryListener(
+        onFrame: ((KtosUsb2TelemFrame) -> Unit)?,
+        onError: ((Throwable) -> Unit)? = null
+    ) {
+        telemListener = onFrame
+        telemErrorListener = onError
+        synchronized(streamLock) {
+            if (onFrame != null && (cachedSubMask and TELEM_EP3_MASK) != 0 &&
+                !clientClosed.get() && transport.isOpen
+            ) {
+                ensureTelemReaderAttachedLocked()
+            }
+        }
+    }
+
+    /** Register a callback for asynchronous `'KTL1'` `STREAM_EVENTS` alerts (BW warning / mode change / escape). */
+    fun setEventListener(onEvent: ((KtosUsb2Event) -> Unit)?) {
+        eventListener = onEvent
+    }
+
+    /** Register a callback invoked when KC908 switches USB2 operating mode asynchronously (e.g. hardware F5 escape). */
+    fun setModeChangedListener(onChanged: ((KtosUsb2ModeStatus) -> Unit)?) {
+        modeChangedListener = onChanged
+    }
+
+    fun usb2ModeMcp(subCommand: String): JSONObject = agentRaw("usb2_mode $subCommand")
+    fun usb2SubMcp(subCommand: String): JSONObject = agentRaw("usb2_sub $subCommand")
+    fun usb2BwMcp(): JSONObject = agentRaw("usb2_bw")
+
+    fun getUsb2Mode(timeoutMs: Int = FAST_CTRL_TIMEOUT_MS): KtosUsb2ModeStatus {
+        val rep = transport.rpc(KtosUsb2Protocol.OP_MODE_GET, timeoutMs = timeoutMs)
+        checkRpcStatus(rep.status, "OP_MODE_GET")
+        val st = KtosUsb2Protocol.decodeModeStatus(rep.payload)
+        val prevMode = cachedUsb2Mode
+        subscriptionsSupportedCached = true
+        pureDataSupportedCached = true
+        cachedUsb2Mode = st.mode
+        cachedModeFlags = st.flags
+        cachedModeEpoch = st.modeEpoch
+        cachedSubMask = st.activeMask
+        if (st.mode == KtosUsb2Mode.PURE_DATA) {
+            escapeNotified.set(false)
+        } else if (st.localEscaped && prevMode != KtosUsb2Mode.PURE_DATA) {
+            escapeNotified.set(true)
+        }
+        return st
+    }
+
+    /**
+     * Switch KC908 between [KtosUsb2Mode.SCREEN_MIRROR] (default, local UI interactive) and
+     * [KtosUsb2Mode.PURE_DATA] (fullscreen Pure Data lock on KC908 LCD, full RF/IQ/MCP access).
+     */
+    fun setUsb2Mode(
+        mode: KtosUsb2Mode,
+        keepBgSubs: Boolean = true,
+        timeoutMs: Int = KtosUsb2Transport.DEFAULT_CTRL_TIMEOUT_MS
+    ): KtosUsb2ModeStatus {
+        synchronized(streamLock) {
+            if (clientClosed.get() || !transport.isOpen) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
+            }
+            streamGen.incrementAndGet()
+            if (mode == KtosUsb2Mode.PURE_DATA) {
+                if (screenActive.getAndSet(false)) {
+                    transport.stopScreenReader()
+                }
+            } else {
+                if (iqActive.getAndSet(false)) {
+                    transport.stopIqReader()
+                }
+                transport.stopDemodReader()
+            }
+            val payload = KtosUsb2Protocol.encodeModeReq(mode, keepBgSubs)
+            val rep = transport.rpc(KtosUsb2Protocol.OP_MODE_SET, payload, timeoutMs = timeoutMs)
+            checkRpcStatus(rep.status, "OP_MODE_SET")
+            val st = KtosUsb2Protocol.decodeModeStatus(rep.payload)
+            subscriptionsSupportedCached = true
+            pureDataSupportedCached = true
+            cachedUsb2Mode = st.mode
+            cachedModeFlags = st.flags
+            cachedModeEpoch = st.modeEpoch
+            cachedSubMask = st.activeMask
+            if (st.mode == KtosUsb2Mode.PURE_DATA || !st.localEscaped) {
+                escapeNotified.set(false)
+            }
+            snapshotLiveModeEventBaselineLocked()
+            if ((st.activeMask and TELEM_EP3_MASK) == 0) {
+                transport.stopTelemReader()
+            } else {
+                ensureTelemReaderAttachedLocked()
+            }
+            if (needsKeepalive()) {
+                startKeepalive()
+            } else {
+                stopKeepaliveIfIdle()
+            }
+            return st
+        }
+    }
+
+    /**
+     * Ensure KC908 is in [mode] if the connected firmware advertises Pure Data support;
+     * returns `null` as a clean no-op on pre-V1.7.0 firmware.
+     */
+    fun ensureUsb2Mode(
+        mode: KtosUsb2Mode,
+        keepBgSubs: Boolean = true
+    ): KtosUsb2ModeStatus? {
+        if (!pureDataSupportedCached) return null
+        val cur = getUsb2Mode()
+        if (cur.mode == mode && !cur.localEscaped) {
+            if (needsKeepalive()) startKeepalive()
+            return cur
+        }
+        return setUsb2Mode(mode, keepBgSubs)
+    }
+
+    /**
+     * Subscribe to any KC908 USB2 stream via `OP_SUB_SET (0x52)`.
+     * Automatically attaches the unified EP3 `'KTL1'` reader and 500ms keepalive for telemetry streams.
+     */
+    fun subscribe(
+        config: KtosUsb2SubConfig,
+        timeoutMs: Int = KtosUsb2Transport.DEFAULT_CTRL_TIMEOUT_MS
+    ): KtosUsb2SubStatus {
+        synchronized(streamLock) {
+            if (clientClosed.get() || !transport.isOpen) {
+                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 client closed")
+            }
+            val isTelem = (config.stream.bit and TELEM_EP3_MASK) != 0
+            val hadTelem = (cachedSubMask and TELEM_EP3_MASK) != 0
+            if (config.stream == KtosUsb2Stream.EVENTS) {
+                // Capture current device last_event.event_seq BEFORE enabling EVENTS drain so
+                // historical EVT_MODE_CHANGED entries still sitting in firmware's FIFO queue
+                // cannot corrupt cachedUsb2Mode or fire spurious escape callbacks.
+                snapshotLiveModeEventBaselineLocked()
+            }
+            if (isTelem) {
+                ensureTelemReaderAttachedLocked()
+            }
+            val req = KtosUsb2Protocol.encodeSubReq(KtosUsb2SubAction.SUBSCRIBE, config)
+            val rep = try {
+                transport.rpc(KtosUsb2Protocol.OP_SUB_SET, req, timeoutMs = timeoutMs)
+            } catch (t: Throwable) {
+                if (isTelem && !hadTelem) transport.stopTelemReader()
+                throw t
+            }
+            if (rep.status != 0) {
+                if (isTelem && !hadTelem) transport.stopTelemReader()
+                checkRpcStatus(rep.status, "OP_SUB_SET(${config.stream.wireName})")
+            }
+            val st = KtosUsb2Protocol.decodeSubStatus(rep.payload)
+            subscriptionsSupportedCached = true
+            cachedUsb2Mode = st.mode
+            cachedModeFlags = st.modeFlags
+            cachedSubMask = st.activeMask
+            if (st.mode == KtosUsb2Mode.PURE_DATA) {
+                escapeNotified.set(false)
+            }
+            if (needsKeepalive()) {
+                startKeepalive()
+            }
+            return st
+        }
+    }
+
+    fun subscribeBaro(rateHz: Int = 1): KtosUsb2SubStatus =
+        subscribe(KtosUsb2SubConfig(KtosUsb2Stream.BARO, rateHz = rateHz))
+
+    fun subscribeAttitude(rateHz: Int = 10): KtosUsb2SubStatus =
+        subscribe(KtosUsb2SubConfig(KtosUsb2Stream.ATTITUDE, rateHz = rateHz))
+
+    fun subscribeGps(rateHz: Int = 1): KtosUsb2SubStatus =
+        subscribe(KtosUsb2SubConfig(KtosUsb2Stream.GPS, rateHz = rateHz))
+
+    fun subscribePower(rateHz: Int = 1): KtosUsb2SubStatus =
+        subscribe(KtosUsb2SubConfig(KtosUsb2Stream.POWER, rateHz = rateHz))
+
+    fun subscribeEvents(minIntervalMs: Int = 500): KtosUsb2SubStatus =
+        subscribe(KtosUsb2SubConfig(KtosUsb2Stream.EVENTS, rateHz = minIntervalMs))
+
+    fun subscribeSpectrum(
+        rateHz: Int = 10,
+        centerFreqHz: Long = 0L,
+        spanHz: Int = 0,
+        bins: Int = 256,
+        port: Int = 0,
+        attenuationDb: Int = 0,
+        amplifier: Boolean = false,
+        ifGainDb: Int = 20
+    ): KtosUsb2SubStatus = subscribe(
+        KtosUsb2SubConfig(
+            stream = KtosUsb2Stream.SPECTRUM,
+            rateHz = rateHz,
+            freqHz = centerFreqHz,
+            param0 = spanHz,
+            param1 = bins,
+            param2 = port,
+            param3 = KtosUsb2SubConfig.packRfGain(attenuationDb, amplifier, ifGainDb)
+        )
+    )
+
+    fun subscribeReceiver(
+        rateHz: Int = 10,
+        centerFreqHz: Long = 0L,
+        spanHz: Int = 0,
+        port: Int = 0,
+        attenuationDb: Int = 0,
+        amplifier: Boolean = false,
+        ifGainDb: Int = 20
+    ): KtosUsb2SubStatus = subscribe(
+        KtosUsb2SubConfig(
+            stream = KtosUsb2Stream.RECEIVER,
+            rateHz = rateHz,
+            freqHz = centerFreqHz,
+            param0 = spanHz,
+            param2 = port,
+            param3 = KtosUsb2SubConfig.packRfGain(attenuationDb, amplifier, ifGainDb)
+        )
+    )
+
+    fun unsubscribe(
+        stream: KtosUsb2Stream,
+        timeoutMs: Int = FAST_CTRL_TIMEOUT_MS
+    ): KtosUsb2SubStatus {
+        synchronized(streamLock) {
+            if (stream == KtosUsb2Stream.SCREEN) {
+                streamGen.incrementAndGet()
+                screenActive.set(false)
+                transport.stopScreenReader()
+            } else if (stream == KtosUsb2Stream.IQ) {
+                streamGen.incrementAndGet()
+                iqActive.set(false)
+                transport.stopIqReader()
+            } else if (stream == KtosUsb2Stream.DEMOD) {
+                transport.stopDemodReader()
+            }
+            val req = KtosUsb2Protocol.encodeSubReq(KtosUsb2SubAction.UNSUBSCRIBE, stream)
+            val rep = transport.rpc(KtosUsb2Protocol.OP_SUB_SET, req, timeoutMs = timeoutMs)
+            checkRpcStatus(rep.status, "OP_SUB_SET(unsub ${stream.wireName})")
+            val st = KtosUsb2Protocol.decodeSubStatus(rep.payload)
+            subscriptionsSupportedCached = true
+            cachedUsb2Mode = st.mode
+            cachedModeFlags = st.modeFlags
+            cachedSubMask = st.activeMask
+            if ((st.activeMask and TELEM_EP3_MASK) == 0) {
+                transport.stopTelemReader()
+            }
+            if (!needsKeepalive()) {
+                stopKeepaliveIfIdle()
+            }
+            return st
+        }
+    }
+
+    fun clearSubscriptions(timeoutMs: Int = FAST_CTRL_TIMEOUT_MS): KtosUsb2SubStatus {
+        synchronized(streamLock) {
+            streamGen.incrementAndGet()
+            iqActive.set(false)
+            screenActive.set(false)
+            cachedSubMask = 0
+            transport.stopAllEp3Readers()
+            val req = KtosUsb2Protocol.encodeSubReq(KtosUsb2SubAction.CLEAR_ALL)
+            val rep = transport.rpc(KtosUsb2Protocol.OP_SUB_SET, req, timeoutMs = timeoutMs)
+            transport.drainIqPipe()
+            checkRpcStatus(rep.status, "OP_SUB_SET(clear_all)")
+            val st = KtosUsb2Protocol.decodeSubStatus(rep.payload)
+            subscriptionsSupportedCached = true
+            cachedUsb2Mode = st.mode
+            cachedModeFlags = st.modeFlags
+            cachedSubMask = st.activeMask
+            if (!needsKeepalive()) {
+                stopKeepaliveIfIdle()
+            }
+            return st
+        }
+    }
+
+    fun subscriptionStatus(timeoutMs: Int = FAST_CTRL_TIMEOUT_MS): KtosUsb2SubStatus {
+        val rep = transport.rpc(KtosUsb2Protocol.OP_SUB_STATUS, timeoutMs = timeoutMs)
+        checkRpcStatus(rep.status, "OP_SUB_STATUS")
+        val st = KtosUsb2Protocol.decodeSubStatus(rep.payload)
+        subscriptionsSupportedCached = true
+        cachedUsb2Mode = st.mode
+        cachedModeFlags = st.modeFlags
+        cachedSubMask = st.activeMask
+        if (st.mode == KtosUsb2Mode.PURE_DATA) {
+            escapeNotified.set(false)
+        }
+        return st
+    }
+
+    fun pollSubscription(
+        stream: KtosUsb2Stream,
+        timeoutMs: Int = FAST_CTRL_TIMEOUT_MS
+    ): KtosUsb2SubPollResult {
+        val req = KtosUsb2Protocol.encodeSubPollReq(stream)
+        val rep = transport.rpc(KtosUsb2Protocol.OP_SUB_POLL, req, timeoutMs = timeoutMs)
+        checkRpcStatus(rep.status, "OP_SUB_POLL(${stream.wireName})")
+        return KtosUsb2Protocol.decodeSubPollReply(rep.payload)
+    }
+
+    fun bandwidthStatus(timeoutMs: Int = FAST_CTRL_TIMEOUT_MS): KtosUsb2BwStatus {
+        val rep = transport.rpc(KtosUsb2Protocol.OP_BW_STATUS, timeoutMs = timeoutMs)
+        checkRpcStatus(rep.status, "OP_BW_STATUS")
+        return KtosUsb2Protocol.decodeBwStatus(rep.payload)
+    }
+
+    fun telemStreamStats(): KtosUsb2TelemStats = KtosUsb2TelemStats(
+        frames = telemFrames.get(),
+        seqGaps = telemSeqGaps.get(),
+        decodeErrors = telemDecodeErrors.get(),
+        wireBytes = telemWireBytes.get(),
+        lastTimestampUs = telemLastTimestampUs.get(),
+        perStreamCounts = LongArray(KtosUsb2Protocol.STREAM_COUNT) { i -> telemPerStreamCounts[i].get() }
+    )
+
+    fun resetTelemStats() {
+        telemFrames.set(0L)
+        telemSeqGaps.set(0L)
+        telemDecodeErrors.set(0L)
+        telemWireBytes.set(0L)
+        telemLastTimestampUs.set(0L)
+        for (c in telemPerStreamCounts) c.set(0L)
+    }
+
+    private fun ensureTelemReaderAttachedLocked() {
+        transport.startTelemReader(
+            onFrame = { frame -> handleTelemFrame(frame) },
+            onError = { err ->
+                telemDecodeErrors.incrementAndGet()
+                telemErrorListener?.invoke(err)
+            }
+        )
+    }
+
+    private fun snapshotLiveModeEventBaselineLocked() {
+        try {
+            val polled = pollSubscription(KtosUsb2Stream.EVENTS, timeoutMs = FAST_CTRL_TIMEOUT_MS)
+            val ev = polled.event
+            if (polled.valid && ev != null && ev.eventSeq > minLiveModeEventSeq &&
+                !(ev.eventType == KtosUsb2EventType.MODE_CHANGED && ev.isLocalEscape &&
+                    cachedUsb2Mode == KtosUsb2Mode.PURE_DATA)
+            ) {
+                minLiveModeEventSeq = ev.eventSeq
+            }
+        } catch (_: Throwable) {
+            // Older firmware or test stub without OP_SUB_POLL(EVENTS): leave baseline unchanged.
+        }
+    }
+
+    private fun handleTelemFrame(frame: KtosUsb2TelemFrame) {
+        telemFrames.incrementAndGet()
+        telemWireBytes.addAndGet(frame.wireBytes.toLong())
+        if (frame.seqGap > 0L) telemSeqGaps.addAndGet(frame.seqGap)
+        telemLastTimestampUs.set(frame.timestampUs)
+        val sid = frame.stream.id
+        if (sid in telemPerStreamCounts.indices) {
+            telemPerStreamCounts[sid].incrementAndGet()
+        }
+        val ev = frame.event
+        if (ev != null) {
+            if (ev.eventType == KtosUsb2EventType.MODE_CHANGED) {
+                val isStaleReplay = ev.eventSeq > 0L && ev.eventSeq <= minLiveModeEventSeq
+                if (!isStaleReplay) {
+                    val prevMode = cachedUsb2Mode
+                    cachedUsb2Mode = ev.mode
+                    if (ev.mode == KtosUsb2Mode.PURE_DATA) {
+                        escapeNotified.set(false)
+                    } else if (ev.isLocalEscape) {
+                        cachedModeFlags = KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED
+                        cachedSubMask = cachedSubMask and KtosUsb2Protocol.SCREEN_MIRROR_ALLOWED_MASK
+                        iqActive.set(false)
+                        transport.stopIqReader()
+                        transport.stopDemodReader()
+                    }
+                    if (prevMode != ev.mode || ev.isLocalEscape) {
+                        notifyModeChangedDedup(
+                            KtosUsb2ModeStatus(
+                                version = KtosUsb2Protocol.CTRL_VERSION,
+                                mode = ev.mode,
+                                flags = if (ev.isLocalEscape) KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED else cachedModeFlags,
+                                activeMask = cachedSubMask,
+                                allowedMask = if (ev.mode == KtosUsb2Mode.PURE_DATA) {
+                                    KtosUsb2Protocol.PURE_DATA_ALLOWED_MASK
+                                } else {
+                                    KtosUsb2Protocol.SCREEN_MIRROR_ALLOWED_MASK
+                                },
+                                conflictRejects = 0,
+                                modeEpoch = cachedModeEpoch,
+                                lastError = 0
+                            ),
+                            isEscape = ev.isLocalEscape
+                        )
+                    }
+                }
+            }
+            eventListener?.invoke(ev)
+        }
+        telemListener?.invoke(frame)
+    }
+
+    private fun notifyModeChangedDedup(status: KtosUsb2ModeStatus, isEscape: Boolean) {
+        if (isEscape && !escapeNotified.compareAndSet(false, true)) return
+        modeChangedListener?.invoke(status)
+    }
+
+    private fun needsKeepalive(): Boolean =
+        screenActive.get() ||
+            iqActive.get() ||
+            cachedUsb2Mode == KtosUsb2Mode.PURE_DATA ||
+            (cachedSubMask and TELEM_EP3_MASK) != 0
 
     // =========================================================================
     // 8. USB2 Shared Network Relay Bridge (Works Without FN3 Remote Gate!)
@@ -1087,18 +1597,70 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         val gen = streamGen.get()
         val wantScreen = screenActive.get()
         val wantIq = iqActive.get()
-        if (!wantScreen && !wantIq) return
+        if (!needsKeepalive()) return
         try {
-            if (wantScreen && !wantIq) {
-                // Use non-blocking OP_SCREEN_STATUS (pure SHM read on device) so FPGA profile
-                // switches (Wi-Fi/LoRa/BT/Zigbee analyzers) can never stall keepalive.
+            if (subscriptionsSupportedCached) {
+                // Non-blocking 64-byte SHM/state read: refreshes the 3s device watchdog for
+                // PURE_DATA, telemetry subscriptions, IQ, and Screen Mirror simultaneously.
+                val prevMode = cachedUsb2Mode
+                val prevFlags = cachedModeFlags
+                val sub = subscriptionStatus(timeoutMs = FAST_CTRL_TIMEOUT_MS)
+                val escapedNow = (prevMode == KtosUsb2Mode.PURE_DATA && sub.mode == KtosUsb2Mode.SCREEN_MIRROR) ||
+                    (sub.localEscaped && (prevFlags and KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED) == 0 && !escapeNotified.get())
+                if (escapedNow) {
+                    synchronized(streamLock) {
+                        if (iqActive.getAndSet(false)) {
+                            transport.stopIqReader()
+                        }
+                        transport.stopDemodReader()
+                        if ((sub.activeMask and TELEM_EP3_MASK) == 0) {
+                            transport.stopTelemReader()
+                        }
+                        stopKeepaliveIfIdle()
+                    }
+                    notifyModeChangedDedup(
+                        KtosUsb2ModeStatus(
+                            version = sub.version,
+                            mode = sub.mode,
+                            flags = sub.modeFlags,
+                            activeMask = sub.activeMask,
+                            allowedMask = sub.allowedMask,
+                            conflictRejects = sub.conflictRejects,
+                            modeEpoch = cachedModeEpoch,
+                            lastError = sub.lastError
+                        ),
+                        isEscape = sub.localEscaped
+                    )
+                    return
+                }
+                if (wantScreen && !wantIq &&
+                    sub.mode == KtosUsb2Mode.SCREEN_MIRROR &&
+                    !sub.isSubscribed(KtosUsb2Stream.SCREEN) &&
+                    screenActive.get() && streamGen.get() == gen
+                ) {
+                    synchronized(streamLock) {
+                        if (!clientClosed.get() && transport.isOpen &&
+                            screenActive.get() && !iqActive.get() &&
+                            cachedUsb2Mode == KtosUsb2Mode.SCREEN_MIRROR &&
+                            streamGen.get() == gen
+                        ) {
+                            val cfg = KtosUsb2Protocol.encodeScreenConfig(lastScreenConfig)
+                            transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, cfg, timeoutMs = FAST_CTRL_TIMEOUT_MS)
+                            cachedSubMask = cachedSubMask or KtosUsb2Stream.SCREEN.bit
+                        }
+                    }
+                }
+                if (!needsKeepalive()) {
+                    stopKeepaliveIfIdle()
+                }
+            } else if (wantScreen && !wantIq) {
+                // Pre-V1.7.0 firmware fallback: non-blocking OP_SCREEN_STATUS.
                 val st = screenStatus(timeoutMs = FAST_CTRL_TIMEOUT_MS)
                 if (!st.active && screenActive.get() && streamGen.get() == gen) {
                     synchronized(streamLock) {
                         if (!clientClosed.get() && transport.isOpen &&
                             screenActive.get() && !iqActive.get() && streamGen.get() == gen
                         ) {
-                            // Self-heal if device stopped screen mirror after a transient pause/timeout.
                             val cfg = KtosUsb2Protocol.encodeScreenConfig(lastScreenConfig)
                             transport.rpc(KtosUsb2Protocol.OP_SCREEN_START, cfg, timeoutMs = FAST_CTRL_TIMEOUT_MS)
                         }
@@ -1123,15 +1685,16 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
             streamGen.incrementAndGet()
             iqActive.set(false)
             screenActive.set(false)
-            transport.stopIqReader()
-            transport.stopScreenReader()
+            cachedSubMask = 0
+            cachedUsb2Mode = KtosUsb2Mode.SCREEN_MIRROR
+            transport.stopAllEp3Readers()
             stopKeepaliveIfIdle()
         }
     }
 
     private fun stopKeepaliveIfIdle() {
         synchronized(keepaliveLock) {
-            if (!iqActive.get() && !screenActive.get()) {
+            if (!needsKeepalive()) {
                 keepaliveTask?.cancel(false)
                 keepaliveTask = null
             }
@@ -1140,6 +1703,7 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
     private fun stopIqStreamQuietlyLocked() {
         if (iqActive.getAndSet(false)) {
+            cachedSubMask = cachedSubMask and KtosUsb2Stream.IQ.bit.inv()
             stopKeepaliveIfIdle()
             transport.stopIqReader()
             try {
@@ -1152,6 +1716,7 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
     private fun stopScreenMirrorQuietlyLocked() {
         if (screenActive.getAndSet(false)) {
+            cachedSubMask = cachedSubMask and KtosUsb2Stream.SCREEN.bit.inv()
             stopKeepaliveIfIdle()
             transport.stopScreenReader()
             try {
@@ -1167,6 +1732,9 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         if (status == KtosUsb2Protocol.ERR_EACCES) {
             throw KtosGateClosedException()
         }
+        if (status == KtosUsb2Protocol.ERR_EPERM) {
+            throw KtosModeConflictException("$opName failed: EPERM (-1) — mode conflict")
+        }
         throw KtosException(status, "$opName failed: ${KtosUsb2Protocol.errnoName(status)} ($status)")
     }
 
@@ -1174,6 +1742,9 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
         if (!json.optBoolean("ok", true)) {
             val code = json.optInt("code", KtosUsb2Protocol.ERR_EIO)
             val err = json.optString("error", KtosUsb2Protocol.errnoName(code))
+            if (code == KtosUsb2Protocol.ERR_EPERM) {
+                throw KtosModeConflictException("$opName failed: $err ($code)")
+            }
             throw KtosException(code, "$opName failed: $err ($code)")
         }
         return json
@@ -1186,6 +1757,33 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
             streamGen.incrementAndGet()
             stopScreenMirrorQuietlyLocked()
             stopIqStreamQuietlyLocked()
+            val hadSubs = cachedSubMask != 0
+            val wasPure = cachedUsb2Mode == KtosUsb2Mode.PURE_DATA
+            cachedSubMask = 0
+            cachedUsb2Mode = KtosUsb2Mode.SCREEN_MIRROR
+            transport.stopAllEp3Readers()
+            if (subscriptionsSupportedCached && transport.isOpen) {
+                if (hadSubs) {
+                    try {
+                        transport.rpc(
+                            KtosUsb2Protocol.OP_SUB_SET,
+                            KtosUsb2Protocol.encodeSubReq(KtosUsb2SubAction.CLEAR_ALL),
+                            timeoutMs = CLOSE_CTRL_TIMEOUT_MS
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (wasPure) {
+                    try {
+                        transport.rpc(
+                            KtosUsb2Protocol.OP_MODE_SET,
+                            KtosUsb2Protocol.encodeModeReq(KtosUsb2Mode.SCREEN_MIRROR, keepBgSubs = false),
+                            timeoutMs = CLOSE_CTRL_TIMEOUT_MS
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             synchronized(keepaliveLock) {
                 keepaliveTask?.cancel(false)
                 keepaliveTask = null
@@ -1211,7 +1809,12 @@ class KtosUsb2Client(val transport: KtosUsb2Transport) : Closeable {
 
     companion object {
         private const val FAST_CTRL_TIMEOUT_MS = 2_000
+        private const val CLOSE_CTRL_TIMEOUT_MS = 500
         private const val SCREEN_KEEPALIVE_INTERVAL_MS = 500L
+        private const val TELEM_EP3_MASK =
+            KtosUsb2Protocol.BG_TELEM_MASK or
+                (1 shl 7) or // SPECTRUM
+                (1 shl 8)    // RECEIVER
 
         private val POW10 = doubleArrayOf(
             1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,

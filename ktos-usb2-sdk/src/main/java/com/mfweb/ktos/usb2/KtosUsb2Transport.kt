@@ -88,15 +88,54 @@ class KtosUsb2Transport private constructor(
     private val ctrlRxBuf = ByteArray(KtosUsb2Protocol.CTRL_HDR_BYTES + KtosUsb2Protocol.CTRL_MAX_PAYLOAD + 1024)
     private val ctrlChunkBuf = ByteArray(KtosUsb2Protocol.EP1_IN_CHUNK_BYTES)
 
-    @Volatile
-    private var iqThread: Thread? = null
-    private val iqStopFlag = AtomicBoolean(false)
+    private class IqSink(
+        val onFrame: (KtosIqFrame) -> Unit,
+        val onError: (Throwable) -> Unit
+    )
+
+    private class DemodSink(
+        val onFrame: (KtosDemodFrame) -> Unit,
+        val onError: (Throwable) -> Unit
+    )
+
+    private class ScreenSink(
+        val onFrame: (KtosScreenFrame) -> Unit,
+        val onError: (Throwable) -> Unit,
+        val onDroppedChunk: () -> Unit,
+        val onNeedKeyframe: () -> Unit
+    )
+
+    private class TelemSink(
+        val onFrame: (KtosUsb2TelemFrame) -> Unit,
+        val onError: (Throwable) -> Unit
+    )
 
     @Volatile
-    private var screenThread: Thread? = null
-    private val screenStopFlag = AtomicBoolean(false)
+    private var ep3Thread: Thread? = null
+    private val ep3StopFlag = AtomicBoolean(false)
+    private val ep3Exiting = AtomicBoolean(false)
+
+    @Volatile
+    private var iqSink: IqSink? = null
+
+    @Volatile
+    private var demodSink: DemodSink? = null
+
+    @Volatile
+    private var screenSink: ScreenSink? = null
+
+    @Volatile
+    private var telemSink: TelemSink? = null
+
+    private val iqResetGen = AtomicInteger(0)
+    private val demodResetGen = AtomicInteger(0)
+    private val screenResetGen = AtomicInteger(0)
+    private val telemResetGen = AtomicInteger(0)
 
     override val isOpen: Boolean get() = !closed.get()
+
+    fun hasActiveEp3Sinks(): Boolean =
+        iqSink != null || demodSink != null || screenSink != null || telemSink != null
 
     private fun tryAcquireConnection(): Boolean {
         synchronized(connStateLock) {
@@ -244,7 +283,7 @@ class KtosUsb2Transport private constructor(
         if (closed.get()) return
         synchronized(ep3Lock) {
             if (closed.get()) return
-            if (iqThread?.isAlive == true || screenThread?.isAlive == true) return
+            if (ep3Thread?.isAlive == true) return
             if (!tryAcquireConnection()) return
             try {
                 val tmp = ByteArray(KtosUsb2Protocol.IQ_AIO_BUF_BYTES)
@@ -260,8 +299,9 @@ class KtosUsb2Transport private constructor(
     }
 
     /**
-     * Start asynchronous QD=8 USB Bulk IN reader on EP3 IN using Android UsbRequest + DirectByteBuffer.
-     * Delivers decoded complex int16 IQ frames to [onFrame] on the high-priority reader thread.
+     * Start or attach to the unified QD=8 USB Bulk IN reader on EP3 IN for `KIQ1` complex IQ frames.
+     * Mutually exclusive with `KSC1` screen mirroring (clears screen sink), while allowing
+     * concurrent `KTL1` telemetry and `KDM1` demod audio on the same EP3 pipe.
      */
     fun startIqReader(
         onFrame: (KtosIqFrame) -> Unit,
@@ -269,49 +309,56 @@ class KtosUsb2Transport private constructor(
     ) {
         synchronized(ep3Lock) {
             if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
-            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
-            if (iqThread?.isAlive == true || screenThread?.isAlive == true) {
-                throw KtosException(KtosUsb2Protocol.ERR_EBUSY, "Previous EP3 reader thread did not stop")
-            }
-            if (!tryAcquireConnection()) {
-                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-            }
-            iqStopFlag.set(false)
-            val t = Thread({
-                try {
-                    try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-                    } catch (_: Throwable) {
-                    }
-                    runIqAioLoop(onFrame, onError)
-                } finally {
-                    releaseConnection()
-                }
-            }, "ktos-usb2-iq-rx").apply { isDaemon = true }
-            iqThread = t
-            try {
-                t.start()
-            } catch (e: Throwable) {
-                iqThread = null
-                releaseConnection()
-                throw e
-            }
+            screenSink = null
+            iqSink = IqSink(onFrame, onError)
+            iqResetGen.incrementAndGet()
+            ensureEp3ReaderStartedLocked()
         }
     }
 
     fun stopIqReader() {
-        iqStopFlag.set(true)
-        if (Thread.currentThread() === iqThread) return
+        iqSink = null
+        if (Thread.currentThread() === ep3Thread) return
         synchronized(ep3Lock) {
-            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
+            iqSink = null
+            if (!hasActiveEp3Sinks()) {
+                stopEp3ReaderLocked(READER_JOIN_TIMEOUT_MS)
+            }
         }
     }
 
     /**
-     * Start asynchronous QD=8 USB Bulk IN reader on EP3 IN for `KSC1` screen mirror chunks.
-     * Reassembles multi-chunk frames and decodes RAW/RLE16 dirty rectangles in-place into a
-     * reusable 800x480 RGB565 direct ByteBuffer.
+     * Start or attach to the unified QD=8 EP3 IN reader for `KDM1` demodulated PCM16 frames.
+     * Mutually exclusive with `KSC1` screen mirroring; coexists with `KIQ1` and `KTL1`.
+     */
+    fun startDemodReader(
+        onFrame: (KtosDemodFrame) -> Unit,
+        onError: (Throwable) -> Unit = {}
+    ) {
+        synchronized(ep3Lock) {
+            if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            screenSink = null
+            demodSink = DemodSink(onFrame, onError)
+            demodResetGen.incrementAndGet()
+            ensureEp3ReaderStartedLocked()
+        }
+    }
+
+    fun stopDemodReader() {
+        demodSink = null
+        if (Thread.currentThread() === ep3Thread) return
+        synchronized(ep3Lock) {
+            demodSink = null
+            if (!hasActiveEp3Sinks()) {
+                stopEp3ReaderLocked(READER_JOIN_TIMEOUT_MS)
+            }
+        }
+    }
+
+    /**
+     * Start or attach to the unified QD=8 EP3 IN reader for `KSC1` screen mirror chunks.
+     * Mutually exclusive with `KIQ1`/`KDM1`, while allowing concurrent `KTL1` background telemetry
+     * (BARO/ATTITUDE/GPS/POWER/EVENTS) on the same EP3 pipe.
      */
     fun startScreenReader(
         onFrame: (KtosScreenFrame) -> Unit,
@@ -321,62 +368,118 @@ class KtosUsb2Transport private constructor(
     ) {
         synchronized(ep3Lock) {
             if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-            stopIqReaderLocked(READER_JOIN_TIMEOUT_MS)
-            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
-            if (iqThread?.isAlive == true || screenThread?.isAlive == true) {
-                throw KtosException(KtosUsb2Protocol.ERR_EBUSY, "Previous EP3 reader thread did not stop")
-            }
-            if (!tryAcquireConnection()) {
-                throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
-            }
-            screenStopFlag.set(false)
-            val t = Thread({
-                try {
-                    try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
-                    } catch (_: Throwable) {
-                    }
-                    runScreenAioLoop(onFrame, onError, onDroppedChunk, onNeedKeyframe)
-                } finally {
-                    releaseConnection()
-                }
-            }, "ktos-usb2-screen-rx").apply { isDaemon = true }
-            screenThread = t
-            try {
-                t.start()
-            } catch (e: Throwable) {
-                screenThread = null
-                releaseConnection()
-                throw e
-            }
+            iqSink = null
+            demodSink = null
+            screenSink = ScreenSink(onFrame, onError, onDroppedChunk, onNeedKeyframe)
+            screenResetGen.incrementAndGet()
+            ensureEp3ReaderStartedLocked()
         }
     }
 
     fun stopScreenReader() {
-        screenStopFlag.set(true)
-        if (Thread.currentThread() === screenThread) return
+        screenSink = null
+        if (Thread.currentThread() === ep3Thread) return
         synchronized(ep3Lock) {
-            stopScreenReaderLocked(READER_JOIN_TIMEOUT_MS)
+            screenSink = null
+            if (!hasActiveEp3Sinks()) {
+                stopEp3ReaderLocked(READER_JOIN_TIMEOUT_MS)
+            }
         }
     }
 
-    private fun stopIqReaderLocked(timeoutMs: Long) {
-        iqStopFlag.set(true)
-        val t = iqThread ?: return
-        if (t === Thread.currentThread()) return
-        joinUninterruptibly(t, timeoutMs)
-        if (!t.isAlive) {
-            iqThread = null
+    /**
+     * Start or attach to the unified QD=8 EP3 IN reader for `KTL1` telemetry / spectrum /
+     * receiver / event frames. Coexists concurrently with Screen Mirror, IQ, and Demod streams.
+     */
+    fun startTelemReader(
+        onFrame: (KtosUsb2TelemFrame) -> Unit,
+        onError: (Throwable) -> Unit = {}
+    ) {
+        synchronized(ep3Lock) {
+            if (closed.get()) throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+            telemSink = TelemSink(onFrame, onError)
+            telemResetGen.incrementAndGet()
+            ensureEp3ReaderStartedLocked()
         }
     }
 
-    private fun stopScreenReaderLocked(timeoutMs: Long) {
-        screenStopFlag.set(true)
-        val t = screenThread ?: return
+    fun stopTelemReader() {
+        telemSink = null
+        if (Thread.currentThread() === ep3Thread) return
+        synchronized(ep3Lock) {
+            telemSink = null
+            if (!hasActiveEp3Sinks()) {
+                stopEp3ReaderLocked(READER_JOIN_TIMEOUT_MS)
+            }
+        }
+    }
+
+    fun stopAllEp3Readers() {
+        iqSink = null
+        demodSink = null
+        screenSink = null
+        telemSink = null
+        if (Thread.currentThread() === ep3Thread) return
+        synchronized(ep3Lock) {
+            iqSink = null
+            demodSink = null
+            screenSink = null
+            telemSink = null
+            stopEp3ReaderLocked(READER_JOIN_TIMEOUT_MS)
+        }
+    }
+
+    private fun ensureEp3ReaderStartedLocked() {
+        val existing = ep3Thread
+        if (existing != null) {
+            if (existing.isAlive && !ep3StopFlag.get() && !ep3Exiting.get()) {
+                return
+            }
+            if (existing === Thread.currentThread()) {
+                return
+            }
+            ep3StopFlag.set(true)
+            joinUninterruptibly(existing, READER_JOIN_TIMEOUT_MS)
+            if (existing.isAlive) {
+                throw KtosException(KtosUsb2Protocol.ERR_EBUSY, "Previous EP3 reader thread did not stop")
+            }
+            ep3Thread = null
+        }
+        if (!tryAcquireConnection()) {
+            throw KtosException(KtosUsb2Protocol.ERR_EIO, "USB2 transport closed")
+        }
+        ep3StopFlag.set(false)
+        ep3Exiting.set(false)
+        val t = Thread({
+            try {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Throwable) {
+                }
+                runEp3AioLoop()
+            } finally {
+                ep3Exiting.set(true)
+                releaseConnection()
+            }
+        }, "ktos-usb2-ep3-rx").apply { isDaemon = true }
+        ep3Thread = t
+        try {
+            t.start()
+        } catch (e: Throwable) {
+            ep3Thread = null
+            ep3Exiting.set(true)
+            releaseConnection()
+            throw e
+        }
+    }
+
+    private fun stopEp3ReaderLocked(timeoutMs: Long) {
+        ep3StopFlag.set(true)
+        val t = ep3Thread ?: return
         if (t === Thread.currentThread()) return
         joinUninterruptibly(t, timeoutMs)
         if (!t.isAlive) {
-            screenThread = null
+            ep3Thread = null
         }
     }
 
@@ -401,156 +504,22 @@ class KtosUsb2Transport private constructor(
         }
     }
 
-    private fun runIqAioLoop(
-        onFrame: (KtosIqFrame) -> Unit,
-        onError: (Throwable) -> Unit
-    ) {
-        if (iqStopFlag.get() || closed.get()) return
-        val qd = IQ_QUEUE_DEPTH
-        val reqs = Array(qd) { backend.createIqRequest() }
-        val bufs = Array(qd) {
-            ByteBuffer.allocateDirect(KtosUsb2Protocol.IQ_AIO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-        }
-        val initialized = BooleanArray(qd)
-        val inflight = BooleanArray(qd)
-        val decodedBuf = ShortArray(KtosUsb2Protocol.IQ_CHUNK_SAMPLES * 2)
-        var synced = false
-        var expectedSeq = 0L
-
-        try {
-            for (i in 0 until qd) {
-                if (iqStopFlag.get() || closed.get()) return
-                if (!reqs[i].initialize()) {
-                    throw KtosException(KtosUsb2Protocol.ERR_EIO, "UsbRequest.initialize(epIqIn) failed")
-                }
-                initialized[i] = true
-                reqs[i].clientData = i
-                bufs[i].clear()
-                if (reqs[i].queue(bufs[i])) {
-                    inflight[i] = true
-                }
-            }
-
-            while (!iqStopFlag.get() && !closed.get()) {
-                val done: Any? = try {
-                    backend.requestWait(150L)
-                } catch (_: TimeoutException) {
-                    null
-                } catch (e: Exception) {
-                    if (!iqStopFlag.get() && !closed.get()) onError(e)
-                    break
-                }
-                if (done == null) continue
-
-                val idx = (done as? Int) ?: continue
-                if (idx !in 0 until qd) continue
-                inflight[idx] = false
-
-                val buf = bufs[idx]
-                val got = buf.position()
-                if (got >= KtosUsb2Protocol.IQ_FRAME_HDR_BYTES && !iqStopFlag.get()) {
-                    val hdr = KtosUsb2Protocol.decodeIqFrameHeader(buf, got)
-                    if (hdr != null) {
-                        // Sync to seq==0 (or accept immediately if stream was already mid-flight)
-                        if (!synced) {
-                            if (hdr.seq == 0L || hdr.seq > 64L) {
-                                synced = true
-                                expectedSeq = hdr.seq
-                            }
-                        }
-                        if (synced) {
-                            val gap = if (hdr.seq > expectedSeq) hdr.seq - expectedSeq else 0L
-                            expectedSeq = hdr.seq + 1L
-                            val decRc = KtosUsb2Codec.decodeDirect(
-                                codec = hdr.codec,
-                                directBuf = buf,
-                                srcOffset = KtosUsb2Protocol.IQ_FRAME_HDR_BYTES,
-                                srcLen = hdr.payloadBytes,
-                                dst = decodedBuf,
-                                sampleCount = hdr.sampleCount
-                            )
-                            if (decRc == 0) {
-                                val rms = KtosUsb2Codec.computeRmsDbfs(decodedBuf, hdr.sampleCount)
-                                onFrame(
-                                    KtosIqFrame(
-                                        seq = hdr.seq,
-                                        centerFreqHz = hdr.centerFreqHz,
-                                        sampleRateHz = hdr.sampleRateHz,
-                                        sampleCount = hdr.sampleCount,
-                                        codec = hdr.codec,
-                                        flags = hdr.flags,
-                                        wireBytes = got,
-                                        droppedTotal = hdr.droppedTotal,
-                                        seqGap = gap,
-                                        rmsDbfs = rms,
-                                        iq = decodedBuf
-                                    )
-                                )
-                            } else {
-                                onError(
-                                    KtosProtocolException(
-                                        "IQ decode failed rc=$decRc codec=${hdr.codec} samples=${hdr.sampleCount}",
-                                        decRc
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Re-queue URB immediately for continuous zero-gap streaming
-                if (!iqStopFlag.get() && !closed.get()) {
-                    buf.clear()
-                    if (reqs[idx].queue(buf)) {
-                        inflight[idx] = true
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            if (!iqStopFlag.get() && !closed.get()) onError(t)
-        } finally {
-            // Cancel and cleanly drain all in-flight UsbRequests before closing them.
-            for (i in 0 until qd) {
-                if (inflight[i]) {
-                    try {
-                        reqs[i].cancel()
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-            var remaining = inflight.count { it }
-            var attempts = 0
-            while (remaining > 0 && attempts < qd + 4) {
-                attempts++
-                try {
-                    val done = backend.requestWait(80L) ?: break
-                    val idx = (done as? Int) ?: continue
-                    if (idx in 0 until qd && inflight[idx]) {
-                        inflight[idx] = false
-                        remaining--
-                    }
-                } catch (_: Throwable) {
-                    break
-                }
-            }
-            for (i in 0 until qd) {
-                if (initialized[i]) {
-                    try {
-                        reqs[i].close()
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
+    private fun dispatchEp3LoopError(err: Throwable) {
+        if (ep3StopFlag.get() || closed.get()) return
+        val iqErr = iqSink?.onError
+        val demodErr = demodSink?.onError
+        val scrErr = screenSink?.onError
+        val telErr = telemSink?.onError
+        iqErr?.invoke(err)
+        if (demodErr != null && demodErr !== iqErr) demodErr.invoke(err)
+        if (scrErr != null && scrErr !== iqErr && scrErr !== demodErr) scrErr.invoke(err)
+        if (telErr != null && telErr !== iqErr && telErr !== demodErr && telErr !== scrErr) {
+            telErr.invoke(err)
         }
     }
 
-    private fun runScreenAioLoop(
-        onFrame: (KtosScreenFrame) -> Unit,
-        onError: (Throwable) -> Unit,
-        onDroppedChunk: () -> Unit,
-        onNeedKeyframe: () -> Unit
-    ) {
-        if (screenStopFlag.get() || closed.get()) return
+    private fun runEp3AioLoop() {
+        if (ep3StopFlag.get() || closed.get()) return
         val qd = IQ_QUEUE_DEPTH
         val reqs = Array(qd) { backend.createIqRequest() }
         val bufs = Array(qd) {
@@ -558,22 +527,41 @@ class KtosUsb2Transport private constructor(
         }
         val initialized = BooleanArray(qd)
         val inflight = BooleanArray(qd)
-        val fbDirect = ByteBuffer.allocateDirect(KtosUsb2Protocol.SCREEN_FB_BYTES)
-            .order(ByteOrder.LITTLE_ENDIAN)
-        val assemblyBuf = ByteArray(KtosUsb2Protocol.SCREEN_FB_BYTES + 8192)
 
+        // Lazy per-stream decode buffers (zero allocation for inactive streams, zero GC on hot path)
+        var decodedIqBuf: ShortArray? = null
+        var demodPcmBuf: ShortArray? = null
+        var fbDirect: ByteBuffer? = null
+        var assemblyBuf: ByteArray? = null
+
+        // IQ stream state
+        var seenIqGen = iqResetGen.get()
+        var iqSynced = false
+        var iqExpectedSeq = 0L
+
+        // Demod stream state
+        var seenDemodGen = demodResetGen.get()
+        var demodSynced = false
+        var demodExpectedSeq = 0L
+
+        // Screen stream state
+        var seenScreenGen = screenResetGen.get()
         var haveKeyframe = false
-        var synced = false
-        var expectedSeq = 0L
-
+        var screenSynced = false
+        var screenExpectedSeq = 0L
         var curSeq = -1L
         var curExpectedChunk = 0
         var curOffset = 0
         var curWireBytes = 0
 
+        // Telemetry stream state
+        var seenTelemGen = telemResetGen.get()
+        var telemSynced = false
+        var telemExpectedSeq = 0L
+
         try {
             for (i in 0 until qd) {
-                if (screenStopFlag.get() || closed.get()) return
+                if (ep3StopFlag.get() || closed.get()) return
                 if (!reqs[i].initialize()) {
                     throw KtosException(KtosUsb2Protocol.ERR_EIO, "UsbRequest.initialize(epIqIn) failed")
                 }
@@ -585,13 +573,26 @@ class KtosUsb2Transport private constructor(
                 }
             }
 
-            while (!screenStopFlag.get() && !closed.get()) {
+            while (!ep3StopFlag.get() && !closed.get()) {
+                if (!hasActiveEp3Sinks()) {
+                    val shouldExit = synchronized(ep3Lock) {
+                        if (!hasActiveEp3Sinks()) {
+                            ep3Exiting.set(true)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldExit) break
+                }
+
                 val done: Any? = try {
                     backend.requestWait(150L)
                 } catch (_: TimeoutException) {
                     null
                 } catch (e: Exception) {
-                    if (!screenStopFlag.get() && !closed.get()) onError(e)
+                    ep3Exiting.set(true)
+                    dispatchEp3LoopError(e)
                     break
                 }
                 if (done == null) continue
@@ -603,131 +604,332 @@ class KtosUsb2Transport private constructor(
                 val buf = bufs[idx]
                 val got = buf.position()
                 var requeued = false
-                if (got >= KtosUsb2Protocol.SCREEN_CHUNK_HDR_BYTES && !screenStopFlag.get()) {
-                    val hdr = KtosUsb2Protocol.decodeScreenChunkHeader(buf, got)
-                    if (hdr != null) {
-                        var acceptChunk = false
-                        if (hdr.chunkIdx == 0) {
-                            if (curExpectedChunk > 0) {
-                                onDroppedChunk()
-                                if (haveKeyframe) {
-                                    haveKeyframe = false
-                                    onNeedKeyframe()
+
+                if (got >= 4 && !ep3StopFlag.get() && !closed.get()) {
+                    buf.order(ByteOrder.LITTLE_ENDIAN)
+                    when (buf.getInt(0)) {
+                        KtosUsb2Protocol.IQ_FRAME_MAGIC -> {
+                            val sink = iqSink
+                            if (sink != null && got >= KtosUsb2Protocol.IQ_FRAME_HDR_BYTES) {
+                                val g = iqResetGen.get()
+                                if (g != seenIqGen) {
+                                    seenIqGen = g
+                                    iqSynced = false
+                                    iqExpectedSeq = 0L
                                 }
-                            }
-                            curSeq = hdr.frameSeq
-                            curExpectedChunk = 0
-                            curOffset = 0
-                            curWireBytes = 0
-                            acceptChunk = true
-                        } else if (hdr.frameSeq == curSeq && hdr.chunkIdx == curExpectedChunk) {
-                            acceptChunk = true
-                        } else {
-                            onDroppedChunk()
-                            curExpectedChunk = 0
-                            curOffset = 0
-                            if (haveKeyframe) {
-                                haveKeyframe = false
-                                onNeedKeyframe()
-                            }
-                        }
-
-                        if (acceptChunk) {
-                            if (curOffset + hdr.payloadBytes <= assemblyBuf.size) {
-                                val dup = buf.duplicate()
-                                dup.position(KtosUsb2Protocol.SCREEN_CHUNK_HDR_BYTES)
-                                dup.get(assemblyBuf, curOffset, hdr.payloadBytes)
-                                curOffset += hdr.payloadBytes
-                                curWireBytes += got
-                                curExpectedChunk++
-
-                                // Re-arm this URB immediately before decode & presentation so EP3 IN
-                                // stays saturated even while the caller renders the completed frame.
-                                if (!screenStopFlag.get() && !closed.get()) {
-                                    buf.clear()
-                                    if (reqs[idx].queue(buf)) {
-                                        inflight[idx] = true
+                                val hdr = KtosUsb2Protocol.decodeIqFrameHeader(buf, got)
+                                if (hdr != null) {
+                                    if (!iqSynced) {
+                                        if (hdr.seq == 0L || hdr.seq > 64L) {
+                                            iqSynced = true
+                                            iqExpectedSeq = hdr.seq
+                                        }
                                     }
-                                    requeued = true
-                                }
-
-                                if (curExpectedChunk == hdr.chunkCount) {
-                                    curExpectedChunk = 0
-                                    if (curOffset != hdr.frameBytes) {
-                                        onDroppedChunk()
-                                        haveKeyframe = false
-                                        onNeedKeyframe()
-                                    } else if (!hdr.isKeyframe && !haveKeyframe) {
-                                        onNeedKeyframe()
-                                    } else {
-                                        val t0 = System.nanoTime()
-                                        val decRc = KtosUsb2Codec.applyScreenRectToRgb565(
+                                    if (iqSynced) {
+                                        val gap = if (hdr.seq > iqExpectedSeq) hdr.seq - iqExpectedSeq else 0L
+                                        iqExpectedSeq = hdr.seq + 1L
+                                        val dst = decodedIqBuf ?: ShortArray(KtosUsb2Protocol.IQ_CHUNK_SAMPLES * 2).also {
+                                            decodedIqBuf = it
+                                        }
+                                        val decRc = KtosUsb2Codec.decodeDirect(
                                             codec = hdr.codec,
-                                            src = assemblyBuf,
-                                            srcOffset = 0,
-                                            srcLen = curOffset,
-                                            x = hdr.x,
-                                            y = hdr.y,
-                                            w = hdr.width,
-                                            h = hdr.height,
-                                            fbBuf = fbDirect
+                                            directBuf = buf,
+                                            srcOffset = KtosUsb2Protocol.IQ_FRAME_HDR_BYTES,
+                                            srcLen = hdr.payloadBytes,
+                                            dst = dst,
+                                            sampleCount = hdr.sampleCount
                                         )
-                                        val decUs = (System.nanoTime() - t0) / 1000L
+                                        // Re-queue URB before invoking user callback to maximize throughput.
+                                        if (!ep3StopFlag.get() && !closed.get()) {
+                                            buf.clear()
+                                            if (reqs[idx].queue(buf)) inflight[idx] = true
+                                            requeued = true
+                                        }
                                         if (decRc == 0) {
-                                            if (hdr.isKeyframe) haveKeyframe = true
-                                            val gap = if (synced && hdr.frameSeq > expectedSeq) {
-                                                hdr.frameSeq - expectedSeq
-                                            } else {
-                                                0L
-                                            }
-                                            synced = true
-                                            expectedSeq = hdr.frameSeq + 1L
-                                            val viewBuf = fbDirect.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-                                            viewBuf.rewind()
-                                            onFrame(
-                                                KtosScreenFrame(
-                                                    frameSeq = hdr.frameSeq,
-                                                    x = hdr.x,
-                                                    y = hdr.y,
-                                                    width = hdr.width,
-                                                    height = hdr.height,
-                                                    screenWidth = KtosUsb2Protocol.SCREEN_WIDTH,
-                                                    screenHeight = KtosUsb2Protocol.SCREEN_HEIGHT,
+                                            val rms = KtosUsb2Codec.computeRmsDbfs(dst, hdr.sampleCount)
+                                            sink.onFrame(
+                                                KtosIqFrame(
+                                                    seq = hdr.seq,
+                                                    centerFreqHz = hdr.centerFreqHz,
+                                                    sampleRateHz = hdr.sampleRateHz,
+                                                    sampleCount = hdr.sampleCount,
                                                     codec = hdr.codec,
-                                                    isKeyframe = hdr.isKeyframe,
-                                                    chunkCount = hdr.chunkCount,
-                                                    wireBytes = curWireBytes,
-                                                    rawBytes = hdr.width * hdr.height * 2,
-                                                    decodeUs = decUs,
+                                                    flags = hdr.flags,
+                                                    wireBytes = got,
+                                                    droppedTotal = hdr.droppedTotal,
                                                     seqGap = gap,
-                                                    rgb565Buffer = viewBuf
+                                                    rmsDbfs = rms,
+                                                    iq = dst
                                                 )
                                             )
                                         } else {
-                                            haveKeyframe = false
-                                            onError(
+                                            sink.onError(
                                                 KtosProtocolException(
-                                                    "Screen decode failed rc=$decRc codec=${hdr.codec} " +
-                                                        "rect=${hdr.x},${hdr.y} ${hdr.width}x${hdr.height}",
+                                                    "IQ decode failed rc=$decRc codec=${hdr.codec} samples=${hdr.sampleCount}",
                                                     decRc
                                                 )
                                             )
-                                            onNeedKeyframe()
                                         }
                                     }
                                 }
-                            } else {
-                                onDroppedChunk()
-                                curExpectedChunk = 0
-                                curOffset = 0
-                                haveKeyframe = false
-                                onNeedKeyframe()
+                            }
+                        }
+
+                        KtosUsb2Protocol.DEMOD_FRAME_MAGIC -> {
+                            val sink = demodSink
+                            if (sink != null && got >= KtosUsb2Protocol.DEMOD_FRAME_HDR_BYTES) {
+                                val g = demodResetGen.get()
+                                if (g != seenDemodGen) {
+                                    seenDemodGen = g
+                                    demodSynced = false
+                                    demodExpectedSeq = 0L
+                                }
+                                val hdr = KtosUsb2Protocol.decodeDemodFrameHeader(buf, got)
+                                if (hdr != null) {
+                                    val sampleShorts = hdr.frameCount * hdr.channels
+                                    val existingPcm = demodPcmBuf
+                                    val dst = if (existingPcm != null && existingPcm.size >= sampleShorts) {
+                                        existingPcm
+                                    } else {
+                                        ShortArray(sampleShorts).also { demodPcmBuf = it }
+                                    }
+                                    var pos = KtosUsb2Protocol.DEMOD_FRAME_HDR_BYTES
+                                    for (sIdx in 0 until sampleShorts) {
+                                        dst[sIdx] = buf.getShort(pos)
+                                        pos += 2
+                                    }
+                                    if (!ep3StopFlag.get() && !closed.get()) {
+                                        buf.clear()
+                                        if (reqs[idx].queue(buf)) inflight[idx] = true
+                                        requeued = true
+                                    }
+                                    val gap = if (demodSynced && hdr.seq > demodExpectedSeq) {
+                                        hdr.seq - demodExpectedSeq
+                                    } else {
+                                        0L
+                                    }
+                                    demodSynced = true
+                                    demodExpectedSeq = hdr.seq + 1L
+                                    sink.onFrame(
+                                        KtosDemodFrame(
+                                            seq = hdr.seq,
+                                            centerFreqHz = hdr.centerFreqHz,
+                                            sampleRateHz = hdr.sampleRateHz,
+                                            frameCount = hdr.frameCount,
+                                            demodMode = hdr.demodMode,
+                                            channels = hdr.channels,
+                                            flags = hdr.flags,
+                                            stereoBlendPct = hdr.stereoBlendPct,
+                                            fieldDbmX10 = hdr.fieldDbmX10,
+                                            wireBytes = got,
+                                            seqGap = gap,
+                                            pcm16 = dst
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        KtosUsb2Protocol.SCREEN_FRAME_MAGIC -> {
+                            val sink = screenSink
+                            if (sink != null && got >= KtosUsb2Protocol.SCREEN_CHUNK_HDR_BYTES) {
+                                val g = screenResetGen.get()
+                                if (g != seenScreenGen) {
+                                    seenScreenGen = g
+                                    haveKeyframe = false
+                                    screenSynced = false
+                                    screenExpectedSeq = 0L
+                                    curSeq = -1L
+                                    curExpectedChunk = 0
+                                    curOffset = 0
+                                    curWireBytes = 0
+                                }
+                                val hdr = KtosUsb2Protocol.decodeScreenChunkHeader(buf, got)
+                                if (hdr != null) {
+                                    val asm = assemblyBuf ?: ByteArray(KtosUsb2Protocol.SCREEN_FB_BYTES + 8192).also {
+                                        assemblyBuf = it
+                                    }
+                                    val fb = fbDirect ?: ByteBuffer.allocateDirect(KtosUsb2Protocol.SCREEN_FB_BYTES)
+                                        .order(ByteOrder.LITTLE_ENDIAN)
+                                        .also { fbDirect = it }
+                                    var acceptChunk = false
+                                    if (hdr.chunkIdx == 0) {
+                                        if (curExpectedChunk > 0) {
+                                            sink.onDroppedChunk()
+                                            if (haveKeyframe) {
+                                                haveKeyframe = false
+                                                sink.onNeedKeyframe()
+                                            }
+                                        }
+                                        curSeq = hdr.frameSeq
+                                        curExpectedChunk = 0
+                                        curOffset = 0
+                                        curWireBytes = 0
+                                        acceptChunk = true
+                                    } else if (hdr.frameSeq == curSeq && hdr.chunkIdx == curExpectedChunk) {
+                                        acceptChunk = true
+                                    } else {
+                                        sink.onDroppedChunk()
+                                        curExpectedChunk = 0
+                                        curOffset = 0
+                                        if (haveKeyframe) {
+                                            haveKeyframe = false
+                                            sink.onNeedKeyframe()
+                                        }
+                                    }
+
+                                    if (acceptChunk) {
+                                        if (curOffset + hdr.payloadBytes <= asm.size) {
+                                            val dup = buf.duplicate()
+                                            dup.position(KtosUsb2Protocol.SCREEN_CHUNK_HDR_BYTES)
+                                            dup.get(asm, curOffset, hdr.payloadBytes)
+                                            curOffset += hdr.payloadBytes
+                                            curWireBytes += got
+                                            curExpectedChunk++
+
+                                            // Re-arm URB immediately before decode & presentation so EP3 IN
+                                            // stays saturated even while the caller renders the frame.
+                                            if (!ep3StopFlag.get() && !closed.get()) {
+                                                buf.clear()
+                                                if (reqs[idx].queue(buf)) inflight[idx] = true
+                                                requeued = true
+                                            }
+
+                                            if (curExpectedChunk == hdr.chunkCount) {
+                                                curExpectedChunk = 0
+                                                if (curOffset != hdr.frameBytes) {
+                                                    sink.onDroppedChunk()
+                                                    haveKeyframe = false
+                                                    sink.onNeedKeyframe()
+                                                } else if (!hdr.isKeyframe && !haveKeyframe) {
+                                                    sink.onNeedKeyframe()
+                                                } else {
+                                                    val t0 = System.nanoTime()
+                                                    val decRc = KtosUsb2Codec.applyScreenRectToRgb565(
+                                                        codec = hdr.codec,
+                                                        src = asm,
+                                                        srcOffset = 0,
+                                                        srcLen = curOffset,
+                                                        x = hdr.x,
+                                                        y = hdr.y,
+                                                        w = hdr.width,
+                                                        h = hdr.height,
+                                                        fbBuf = fb
+                                                    )
+                                                    val decUs = (System.nanoTime() - t0) / 1000L
+                                                    if (decRc == 0) {
+                                                        if (hdr.isKeyframe) haveKeyframe = true
+                                                        val gap = if (screenSynced && hdr.frameSeq > screenExpectedSeq) {
+                                                            hdr.frameSeq - screenExpectedSeq
+                                                        } else {
+                                                            0L
+                                                        }
+                                                        screenSynced = true
+                                                        screenExpectedSeq = hdr.frameSeq + 1L
+                                                        val viewBuf = fb.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                                                        viewBuf.rewind()
+                                                        sink.onFrame(
+                                                            KtosScreenFrame(
+                                                                frameSeq = hdr.frameSeq,
+                                                                x = hdr.x,
+                                                                y = hdr.y,
+                                                                width = hdr.width,
+                                                                height = hdr.height,
+                                                                screenWidth = KtosUsb2Protocol.SCREEN_WIDTH,
+                                                                screenHeight = KtosUsb2Protocol.SCREEN_HEIGHT,
+                                                                codec = hdr.codec,
+                                                                isKeyframe = hdr.isKeyframe,
+                                                                chunkCount = hdr.chunkCount,
+                                                                wireBytes = curWireBytes,
+                                                                rawBytes = hdr.width * hdr.height * 2,
+                                                                decodeUs = decUs,
+                                                                seqGap = gap,
+                                                                rgb565Buffer = viewBuf
+                                                            )
+                                                        )
+                                                    } else {
+                                                        haveKeyframe = false
+                                                        sink.onError(
+                                                            KtosProtocolException(
+                                                                "Screen decode failed rc=$decRc codec=${hdr.codec} " +
+                                                                    "rect=${hdr.x},${hdr.y} ${hdr.width}x${hdr.height}",
+                                                                decRc
+                                                            )
+                                                        )
+                                                        sink.onNeedKeyframe()
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            sink.onDroppedChunk()
+                                            curExpectedChunk = 0
+                                            curOffset = 0
+                                            haveKeyframe = false
+                                            sink.onNeedKeyframe()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        KtosUsb2Protocol.TELEM_FRAME_MAGIC -> {
+                            val sink = telemSink
+                            if (sink != null && got >= KtosUsb2Protocol.TELEM_FRAME_HDR_BYTES) {
+                                val g = telemResetGen.get()
+                                if (g != seenTelemGen) {
+                                    seenTelemGen = g
+                                    telemSynced = false
+                                    telemExpectedSeq = 0L
+                                }
+                                val hdr = KtosUsb2Protocol.decodeTelemFrameHeader(buf, got)
+                                if (hdr != null) {
+                                    val raw = ByteArray(hdr.payloadBytes)
+                                    if (hdr.payloadBytes > 0) {
+                                        val dup = buf.duplicate()
+                                        dup.position(KtosUsb2Protocol.TELEM_FRAME_HDR_BYTES)
+                                        dup.get(raw, 0, hdr.payloadBytes)
+                                    }
+                                    if (!ep3StopFlag.get() && !closed.get()) {
+                                        buf.clear()
+                                        if (reqs[idx].queue(buf)) inflight[idx] = true
+                                        requeued = true
+                                    }
+                                    val gap = if (telemSynced && hdr.seq > telemExpectedSeq) {
+                                        hdr.seq - telemExpectedSeq
+                                    } else {
+                                        0L
+                                    }
+                                    telemSynced = true
+                                    telemExpectedSeq = hdr.seq + 1L
+                                    val isBin = hdr.format == KtosUsb2Protocol.TELEM_FMT_BINARY
+                                    val frame = KtosUsb2TelemFrame(
+                                        seq = hdr.seq,
+                                        timestampUs = hdr.timestampUs,
+                                        stream = hdr.stream,
+                                        format = hdr.format,
+                                        flags = hdr.flags,
+                                        payloadBytes = hdr.payloadBytes,
+                                        droppedTotal = hdr.droppedTotal,
+                                        detail = hdr.detail,
+                                        seqGap = gap,
+                                        wireBytes = got,
+                                        rawPayload = raw,
+                                        baro = if (isBin && hdr.stream == KtosUsb2Stream.BARO) KtosUsb2Protocol.decodeBaroSample(raw) else null,
+                                        attitude = if (isBin && hdr.stream == KtosUsb2Stream.ATTITUDE) KtosUsb2Protocol.decodeAttitudeSample(raw) else null,
+                                        gps = if (isBin && hdr.stream == KtosUsb2Stream.GPS) KtosUsb2Protocol.decodeGpsSample(raw) else null,
+                                        power = if (isBin && hdr.stream == KtosUsb2Stream.POWER) KtosUsb2Protocol.decodePowerSample(raw) else null,
+                                        spectrum = if (isBin && hdr.stream == KtosUsb2Stream.SPECTRUM) KtosUsb2Protocol.decodeSpectrumSample(raw) else null,
+                                        receiver = if (isBin && hdr.stream == KtosUsb2Stream.RECEIVER) KtosUsb2Protocol.decodeReceiverSample(raw) else null,
+                                        event = if (isBin && hdr.stream == KtosUsb2Stream.EVENTS) KtosUsb2Protocol.decodeUsb2Event(raw) else null
+                                    )
+                                    sink.onFrame(frame)
+                                }
                             }
                         }
                     }
                 }
 
-                if (!requeued && !screenStopFlag.get() && !closed.get()) {
+                if (!requeued && !ep3StopFlag.get() && !closed.get()) {
                     buf.clear()
                     if (reqs[idx].queue(buf)) {
                         inflight[idx] = true
@@ -735,8 +937,10 @@ class KtosUsb2Transport private constructor(
                 }
             }
         } catch (t: Throwable) {
-            if (!screenStopFlag.get() && !closed.get()) onError(t)
+            ep3Exiting.set(true)
+            dispatchEp3LoopError(t)
         } finally {
+            ep3Exiting.set(true)
             for (i in 0 until qd) {
                 if (inflight[i]) {
                     try {
@@ -773,8 +977,11 @@ class KtosUsb2Transport private constructor(
 
     override fun close() {
         closed.set(true)
-        iqStopFlag.set(true)
-        screenStopFlag.set(true)
+        ep3StopFlag.set(true)
+        iqSink = null
+        demodSink = null
+        screenSink = null
+        telemSink = null
 
         var doNativeClose = false
         synchronized(connStateLock) {
@@ -790,15 +997,14 @@ class KtosUsb2Transport private constructor(
         }
 
         val cur = Thread.currentThread()
-        val onReaderThread = (cur === iqThread || cur === screenThread)
+        val onReaderThread = (cur === ep3Thread)
         if (onReaderThread) {
             // Defer native close to this reader thread's own finally -> releaseConnection().
             return
         }
 
         synchronized(ep3Lock) {
-            stopIqReaderLocked(CLOSE_JOIN_TIMEOUT_MS)
-            stopScreenReaderLocked(CLOSE_JOIN_TIMEOUT_MS)
+            stopEp3ReaderLocked(CLOSE_JOIN_TIMEOUT_MS)
         }
 
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_WAIT_TIMEOUT_MS)

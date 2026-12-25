@@ -498,4 +498,274 @@ class KtosUsb2ProtocolTest {
         // Error response returns null so caller routes through checkAgentOk
         assertNull(KtosUsb2Client.parseSpectrumJsonFast("""{"ok":false,"code":-11}"""))
     }
+
+    @Test
+    fun modeSubBwAndPollControlWireLayoutsMatchFirmware() {
+        assertEquals("EPERM", KtosUsb2Protocol.errnoName(KtosUsb2Protocol.ERR_EPERM))
+
+        // 16-byte kc_usb2_mode_req
+        val mreq = KtosUsb2Protocol.encodeModeReq(KtosUsb2Mode.PURE_DATA, keepBgSubs = true)
+        assertEquals(KtosUsb2Protocol.MODE_REQ_BYTES, mreq.size)
+        val mbb = ByteBuffer.wrap(mreq).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(1, mbb.getInt(0))
+        assertEquals(1, mbb.getInt(4))
+        assertEquals(KtosUsb2Protocol.MODE_REQ_KEEP_BG_SUBS, mbb.getInt(8))
+        assertEquals(0, mbb.getInt(12))
+
+        // 32-byte kc_usb2_mode_status
+        val mstBuf = ByteBuffer.allocate(KtosUsb2Protocol.MODE_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        mstBuf.putInt(1)
+        mstBuf.putInt(KtosUsb2Mode.PURE_DATA.code)
+        mstBuf.putInt(
+            KtosUsb2Protocol.MODE_FLAG_UI_LOCKED or
+                KtosUsb2Protocol.MODE_FLAG_FULLSCREEN or
+                KtosUsb2Protocol.MODE_FLAG_BW_WARNING
+        )
+        mstBuf.putInt(KtosUsb2Stream.SPECTRUM.bit or KtosUsb2Stream.POWER.bit)
+        mstBuf.putInt(KtosUsb2Protocol.PURE_DATA_ALLOWED_MASK)
+        mstBuf.putInt(3)
+        mstBuf.putInt(7)
+        mstBuf.putInt(0)
+        val mst = KtosUsb2Protocol.decodeModeStatus(mstBuf.array())
+        assertEquals(KtosUsb2Mode.PURE_DATA, mst.mode)
+        assertTrue(mst.uiLocked && mst.fullscreen && mst.bwWarning)
+        assertFalse(mst.localEscaped || mst.bwCritical)
+        assertEquals(7L, mst.modeEpoch)
+        assertEquals(3, mst.conflictRejects)
+
+        // 64-byte kc_usb2_sub_req
+        val gain = KtosUsb2SubConfig.packRfGain(attenuationDb = 12, amplifier = true, ifGainDb = 24)
+        val sreq = KtosUsb2Protocol.encodeSubReq(
+            KtosUsb2SubAction.SUBSCRIBE,
+            KtosUsb2SubConfig(
+                stream = KtosUsb2Stream.SPECTRUM,
+                rateHz = 15,
+                freqHz = 433_920_000L,
+                param0 = 2_000_000,
+                param1 = 400,
+                param2 = 2,
+                param3 = gain,
+                flags = 0
+            )
+        )
+        assertEquals(KtosUsb2Protocol.SUB_REQ_BYTES, sreq.size)
+        val sbb = ByteBuffer.wrap(sreq).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(1, sbb.getInt(0))
+        assertEquals(KtosUsb2SubAction.SUBSCRIBE.code, sbb.getInt(4))
+        assertEquals(KtosUsb2Stream.SPECTRUM.id, sbb.getInt(8))
+        assertEquals(15, sbb.getInt(12))
+        assertEquals(433_920_000L, sbb.getLong(16))
+        assertEquals(2_000_000, sbb.getInt(24))
+        assertEquals(400, sbb.getInt(28))
+        assertEquals(2, sbb.getInt(32))
+        assertEquals(gain, sbb.getInt(36))
+        assertEquals(0, sbb.getInt(44))
+        assertEquals(0L, sbb.getLong(48))
+        assertEquals(0L, sbb.getLong(56))
+
+        // 64-byte kc_usb2_sub_status
+        val sstBuf = ByteBuffer.allocate(KtosUsb2Protocol.SUB_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        sstBuf.putInt(1)
+        sstBuf.putInt(KtosUsb2Mode.SCREEN_MIRROR.code)
+        sstBuf.putInt(KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED)
+        sstBuf.putInt(KtosUsb2Stream.POWER.bit or KtosUsb2Stream.EVENTS.bit)
+        sstBuf.putInt(KtosUsb2Protocol.SCREEN_MIRROR_ALLOWED_MASK)
+        sstBuf.putInt(KtosUsb2BwLevel.WARN.code)
+        sstBuf.putInt(KtosUsb2Protocol.BW_FLAG_HIGH_UTIL)
+        sstBuf.putInt(25_000_000)
+        sstBuf.putInt(21_000_000)
+        sstBuf.putInt(22_000_000)
+        sstBuf.putInt(4)
+        sstBuf.putInt(0)
+        sstBuf.putLong(555L)
+        sstBuf.putLong(2L)
+        val sst = KtosUsb2Protocol.decodeSubStatus(sstBuf.array())
+        assertEquals(KtosUsb2Mode.SCREEN_MIRROR, sst.mode)
+        assertTrue(sst.localEscaped)
+        assertTrue(sst.isSubscribed(KtosUsb2Stream.POWER))
+        assertFalse(sst.isSubscribed(KtosUsb2Stream.SPECTRUM))
+        assertTrue(sst.isAllowed(KtosUsb2Stream.SCREEN))
+        assertEquals(KtosUsb2BwLevel.WARN, sst.bwLevel)
+        assertEquals(555L, sst.telemFramesSent)
+        assertEquals(2L, sst.telemDropped)
+
+        // 88-byte kc_usb2_bw_status
+        val bwBuf = ByteBuffer.allocate(KtosUsb2Protocol.BW_STATUS_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bwBuf.putInt(1)
+        bwBuf.putInt(KtosUsb2BwLevel.CRITICAL.code)
+        bwBuf.putInt(KtosUsb2Protocol.BW_FLAG_OVER_BUDGET or KtosUsb2Protocol.BW_FLAG_DROPS)
+        bwBuf.putInt(97)
+        bwBuf.putInt(25_000_000)
+        bwBuf.putInt(24_300_000)
+        bwBuf.putInt(26_000_000)
+        bwBuf.putInt(24_000_000)
+        bwBuf.putInt(0)
+        bwBuf.putInt(300_000)
+        bwBuf.putInt(12)
+        bwBuf.putInt(KtosUsb2Stream.IQ.bit or KtosUsb2Stream.SPECTRUM.bit)
+        bwBuf.putLong(10L)
+        bwBuf.putLong(0L)
+        bwBuf.putLong(3L)
+        bwBuf.putLong(5L)
+        bwBuf.putLong(9L)
+        val bw = KtosUsb2Protocol.decodeBwStatus(bwBuf.array())
+        assertEquals(KtosUsb2BwLevel.CRITICAL, bw.level)
+        assertTrue(bw.isWarning && bw.isCritical)
+        assertEquals(97, bw.utilPct)
+        assertEquals(24_000_000, bw.iqWireBps)
+        assertEquals(300_000, bw.telemWireBps)
+        assertEquals(10L, bw.iqDropped)
+        assertEquals(3L, bw.telemDropped)
+        assertEquals(5L, bw.backpressureEvents)
+        assertEquals(9L, bw.warnEventsEmitted)
+
+        // 16-byte kc_usb2_sub_poll_req + 24-byte reply + 32-byte POWER payload
+        val pollReq = KtosUsb2Protocol.encodeSubPollReq(KtosUsb2Stream.POWER)
+        assertEquals(KtosUsb2Protocol.SUB_POLL_REQ_BYTES, pollReq.size)
+        val pwrPayload = ByteBuffer.allocate(KtosUsb2Protocol.POWER_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(1); put(88); put(1); put(3)
+            putShort(8382); putShort(12000); putShort(5050); putShort(245)
+            putInt(666666); putInt(2); putInt(0x05); putLong(0L)
+        }.array()
+        val pollRepBytes = ByteBuffer.allocate(KtosUsb2Protocol.SUB_POLL_REP_BYTES + pwrPayload.size)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                putInt(1); putInt(KtosUsb2Stream.POWER.id); putInt(1); putInt(pwrPayload.size)
+                putLong(9_876_543L); put(pwrPayload)
+            }.array()
+        val pollRep = KtosUsb2Protocol.decodeSubPollReply(pollRepBytes)
+        assertTrue(pollRep.valid)
+        assertEquals(KtosUsb2Stream.POWER, pollRep.stream)
+        assertEquals(9_876_543L, pollRep.timestampUs)
+        assertNotNull(pollRep.power)
+        assertEquals(88, pollRep.power!!.batteryPct)
+        assertEquals(8382, pollRep.power!!.batteryMv)
+        assertEquals(24.5, pollRep.power!!.cpuUtilPct, 0.01)
+    }
+
+    @Test
+    fun allTelemetryPayloadsAndTelemDemodFrameHeadersDecodeExact() {
+        // BARO (40 B)
+        val baroBytes = ByteBuffer.allocate(KtosUsb2Protocol.BARO_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x0F); putInt(101788); putInt(12345); putInt(26500); putInt(56700); putInt(43900); putInt(38100)
+            putInt(50); putLong(123456789L)
+        }.array()
+        val baro = KtosUsb2Protocol.decodeBaroSample(baroBytes)!!
+        assertTrue(baro.hasBaro && baro.hasCpuTemp && baro.hasRficTemp && baro.hasRfBoardTemp)
+        assertEquals(1017.88, baro.pressureHpa, 1e-3)
+        assertEquals(56.7, baro.cpuTempC, 1e-3)
+        assertEquals(43.9, baro.rficTempC, 1e-3)
+
+        // ATTITUDE (64 B)
+        val attBytes = ByteBuffer.allocate(KtosUsb2Protocol.ATTITUDE_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt((1 shl 0) or (1 shl 1) or (1 shl 5) or (1 shl 6))
+            putInt(10); putInt(20)
+            putInt(-12500); putInt(4300); putInt(180000); putInt(271500)
+            putInt(10); putInt(-20); putInt(1000)
+            putInt(5); putInt(-5); putInt(0)
+            putInt(100); putInt(200); putInt(300)
+        }.array()
+        val att = KtosUsb2Protocol.decodeAttitudeSample(attBytes)!!
+        assertTrue(att.imuPresent && att.magPresent && att.tiltValid && att.headingValid)
+        assertEquals(-12.5, att.pitchDeg, 1e-3)
+        assertEquals(271.5, att.headingDeg, 1e-3)
+        assertEquals(1000, att.accelMg[2])
+        assertEquals(300, att.magNut[2])
+
+        // GPS (48 B)
+        val gpsBytes = ByteBuffer.allocate(KtosUsb2Protocol.GPS_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(1); put(1); put(1); put(0); put(3); put(11); put(0x0F); put(1)
+            putInt(366793200); putInt(1171819900); putInt(5200); putInt(125); putInt(1700000000); putInt(42)
+            putShort(2026); put(12); put(26); put(3); put(45); put(12); put(0); putLong(0L)
+        }.array()
+        val gps = KtosUsb2Protocol.decodeGpsSample(gpsBytes)!!
+        assertTrue(gps.supported && gps.enabled && gps.active && gps.hasPosition && gps.hasTime)
+        assertEquals(11, gps.satellites)
+        assertEquals(36.67932, gps.latitudeDeg, 1e-5)
+        assertEquals(117.18199, gps.longitudeDeg, 1e-5)
+        assertEquals(2026, gps.year)
+
+        // SPECTRUM (48 B hdr + 4 bins * 2 B)
+        val specBytes = ByteBuffer.allocate(KtosUsb2Protocol.SPECTRUM_SAMPLE_HDR_BYTES + 8)
+            .order(ByteOrder.LITTLE_ENDIAN).apply {
+                putLong(99_000_000L); putLong(101_000_000L); putLong(100_000_000L)
+                putInt(2_000_000); putInt(10_000); putInt(64)
+                putShort(4); put(2); put(0x05)
+                putShort(-4250); putShort(-9800); putInt(2)
+                putShort(-9800); putShort(-9500); putShort(-4250); putShort(-9600)
+            }.array()
+        val spec = KtosUsb2Protocol.decodeSpectrumSample(specBytes)!!
+        assertTrue(spec.validRf && spec.iqDerived && !spec.overload)
+        assertEquals(4, spec.binCount)
+        assertEquals(2, spec.rxPort)
+        assertEquals(-42.5, spec.peakDbm, 1e-3)
+        val sf = spec.toSpectrumFrame()
+        assertEquals(4, sf.points)
+        assertEquals(99_000_000.0, sf.frequenciesHz[0], 1.0)
+        assertEquals(101_000_000.0, sf.frequenciesHz[3], 1.0)
+        assertEquals(-42.5f, sf.levelsDbm[2], 1e-3f)
+
+        // RECEIVER (48 B)
+        val rxBytes = ByteBuffer.allocate(KtosUsb2Protocol.RECEIVER_SAMPLE_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putLong(433_920_000L); putLong(433_920_000L); putInt(2_000_000); putInt(12_500); putInt(2_000_000)
+            put(1); put(2); put(10); put(1); put(20); put(1); put(1); put(0x09)
+            putShort(-6650); putShort(-6700); putInt(99); putInt(0)
+        }.array()
+        val rx = KtosUsb2Protocol.decodeReceiverSample(rxBytes)!!
+        assertTrue(rx.rxRunning && rx.iqDerived && rx.squelchOpen && rx.fieldValid)
+        assertEquals(433_920_000L, rx.centerFreqHz)
+        assertEquals(-66.5, rx.fieldDbm, 1e-3)
+
+        // EVENTS (48 B)
+        val evBytes = ByteBuffer.allocate(KtosUsb2Protocol.EVENT_PAYLOAD_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(KtosUsb2EventType.MODE_CHANGED.code)
+            putInt(KtosUsb2Mode.SCREEN_MIRROR.code)
+            putInt(KtosUsb2BwLevel.OK.code)
+            putInt(0); putInt(0); putInt(25_000_000); putInt(0)
+            putInt(KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED)
+            putLong(0L); putLong(17L)
+        }.array()
+        val ev = KtosUsb2Protocol.decodeUsb2Event(evBytes)!!
+        assertEquals(KtosUsb2EventType.MODE_CHANGED, ev.eventType)
+        assertTrue(ev.isLocalEscape)
+        assertEquals(17L, ev.eventSeq)
+
+        // KTL1 header + PADDED4 check
+        val ktl = ByteBuffer.allocate(32 + 48 + 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0, KtosUsb2Protocol.TELEM_FRAME_MAGIC)
+            putInt(4, 19)
+            putLong(8, 555555L)
+            putShort(16, KtosUsb2Stream.EVENTS.id.toShort())
+            put(18, KtosUsb2Protocol.TELEM_FMT_BINARY.toByte())
+            put(19, (KtosUsb2Protocol.TELEM_FLAG_PADDED4 or KtosUsb2Protocol.TELEM_FLAG_BW_WARNING).toByte())
+            putInt(20, 48)
+            putInt(24, 1)
+            putInt(28, KtosUsb2EventType.MODE_CHANGED.code)
+        }
+        val th = KtosUsb2Protocol.decodeTelemFrameHeader(ktl, 32 + 48 + 4)!!
+        assertEquals(19L, th.seq)
+        assertEquals(KtosUsb2Stream.EVENTS, th.stream)
+        assertNull(KtosUsb2Protocol.decodeTelemFrameHeader(ktl, 32 + 48)) // missing PADDED4
+
+        // KDM1 header + PADDED4 check
+        val kdm = ByteBuffer.allocate(32 + 64 + 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0, KtosUsb2Protocol.DEMOD_FRAME_MAGIC)
+            putInt(4, 5)
+            putLong(8, 101_700_000L)
+            putInt(16, 32_000)
+            putShort(20, 16)
+            put(22, 1)
+            put(23, 2)
+            put(24, (KtosUsb2Protocol.DEMOD_FLAG_SQUELCH_OPEN or KtosUsb2Protocol.FRAME_FLAG_PADDED4).toByte())
+            put(25, 85)
+            putShort(26, -540)
+            putInt(28, 64)
+        }
+        val dh = KtosUsb2Protocol.decodeDemodFrameHeader(kdm, 32 + 64 + 4)!!
+        assertEquals(5L, dh.seq)
+        assertEquals(32_000, dh.sampleRateHz)
+        assertEquals(2, dh.channels)
+        assertEquals(-540, dh.fieldDbmX10)
+        assertNull(KtosUsb2Protocol.decodeDemodFrameHeader(kdm, 32 + 64))
+    }
 }

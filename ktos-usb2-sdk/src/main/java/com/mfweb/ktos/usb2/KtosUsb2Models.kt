@@ -30,7 +30,8 @@ enum class KtosMode(val code: Int, val label: String) {
 enum class KtosIqMode(val code: Int, val wireName: String) {
     TAP(0, "tap"),
     WIDEBAND(1, "wideband"),
-    TEST(2, "test");
+    TEST(2, "test"),
+    DEMOD(3, "demod");
 
     companion object {
         fun fromCode(code: Int): KtosIqMode = values().firstOrNull { it.code == code } ?: TAP
@@ -40,10 +41,76 @@ enum class KtosIqMode(val code: Int, val wireName: String) {
 enum class KtosIqCodec(val code: Int, val wireName: String) {
     CS16(0, "cs16"),
     BLOCK_BP(1, "block_bp"),
-    PACK12(2, "pack12");
+    PACK12(2, "pack12"),
+    PCM16(3, "pcm16");
 
     companion object {
         fun fromCode(code: Int): KtosIqCodec = values().firstOrNull { it.code == code } ?: BLOCK_BP
+    }
+}
+
+enum class KtosUsb2Mode(val code: Int, val wireName: String) {
+    SCREEN_MIRROR(0, "screen_mirror"),
+    PURE_DATA(1, "pure_data");
+
+    companion object {
+        fun fromCode(code: Int): KtosUsb2Mode =
+            values().firstOrNull { it.code == code } ?: SCREEN_MIRROR
+    }
+}
+
+enum class KtosUsb2Stream(val id: Int, val wireName: String) {
+    SCREEN(0, "screen"),
+    BARO(1, "baro"),
+    ATTITUDE(2, "attitude"),
+    GPS(3, "gps"),
+    POWER(4, "power"),
+    IQ(5, "iq"),
+    DEMOD(6, "demod"),
+    SPECTRUM(7, "spectrum"),
+    RECEIVER(8, "receiver"),
+    EVENTS(9, "events");
+
+    val bit: Int get() = 1 shl id
+
+    companion object {
+        fun fromId(id: Int): KtosUsb2Stream? = values().firstOrNull { it.id == id }
+    }
+}
+
+enum class KtosUsb2SubAction(val code: Int) {
+    UNSUBSCRIBE(0),
+    SUBSCRIBE(1),
+    CLEAR_ALL(2);
+
+    companion object {
+        fun fromCode(code: Int): KtosUsb2SubAction =
+            values().firstOrNull { it.code == code } ?: UNSUBSCRIBE
+    }
+}
+
+enum class KtosUsb2BwLevel(val code: Int, val wireName: String) {
+    OK(0, "ok"),
+    WARN(1, "warn"),
+    CRITICAL(2, "critical");
+
+    companion object {
+        fun fromCode(code: Int): KtosUsb2BwLevel =
+            values().firstOrNull { it.code == code } ?: OK
+    }
+}
+
+enum class KtosUsb2EventType(val code: Int, val wireName: String) {
+    NONE(0, "none"),
+    BW_WARNING(1, "bw_warning"),
+    BW_CLEARED(2, "bw_cleared"),
+    MODE_CHANGED(3, "mode_changed"),
+    SUB_CONFLICT(4, "sub_conflict"),
+    BACKPRESSURE(5, "backpressure");
+
+    companion object {
+        fun fromCode(code: Int): KtosUsb2EventType =
+            values().firstOrNull { it.code == code } ?: NONE
     }
 }
 
@@ -222,7 +289,20 @@ data class KtosPingInfo(
     val screenFramesDropped: Long = 0L,
     val netBridgeSupported: Boolean = false,
     val netHostOnline: Boolean = false,
-    val netActiveReqId: Int = 0
+    val netActiveReqId: Int = 0,
+    val demodOutputSupported: Boolean = false,
+    val subscriptionsSupported: Boolean = false,
+    val pureDataSupported: Boolean = false,
+    val usb2Mode: KtosUsb2Mode = KtosUsb2Mode.SCREEN_MIRROR,
+    val usb2ModeFlags: Int = 0,
+    val activeSubMask: Int = 0,
+    val allowedSubMask: Int = KtosUsb2Protocol.SCREEN_MIRROR_ALLOWED_MASK,
+    val conflictRejects: Int = 0,
+    val bwLevel: KtosUsb2BwLevel = KtosUsb2BwLevel.OK,
+    val bwWarnFlags: Int = 0,
+    val bwUtilPct: Int = 0,
+    val bwTotalWireBps: Int = 0,
+    val bwEstimatedBps: Int = 0
 )
 
 enum class KtosHttpMethod(val code: Int, val wireName: String) {
@@ -515,12 +595,350 @@ data class KtosEndpointInfo(
     val iqInAddress: Int
 )
 
+data class KtosUsb2ModeStatus(
+    val version: Int,
+    val mode: KtosUsb2Mode,
+    val flags: Int,
+    val activeMask: Int,
+    val allowedMask: Int,
+    val conflictRejects: Int,
+    val modeEpoch: Long,
+    val lastError: Int
+) {
+    val uiLocked: Boolean get() = (flags and KtosUsb2Protocol.MODE_FLAG_UI_LOCKED) != 0
+    val fullscreen: Boolean get() = (flags and KtosUsb2Protocol.MODE_FLAG_FULLSCREEN) != 0
+    val localEscaped: Boolean get() = (flags and KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED) != 0
+    val bwWarning: Boolean get() = (flags and KtosUsb2Protocol.MODE_FLAG_BW_WARNING) != 0
+    val bwCritical: Boolean get() = (flags and KtosUsb2Protocol.MODE_FLAG_BW_CRITICAL) != 0
+}
+
+data class KtosUsb2SubConfig(
+    val stream: KtosUsb2Stream,
+    val rateHz: Int = 0,
+    val freqHz: Long = 0L,
+    val param0: Int = 0,
+    val param1: Int = 0,
+    val param2: Int = 0,
+    val param3: Int = 0,
+    val flags: Int = 0
+) {
+    companion object {
+        fun packRfGain(attenuationDb: Int, amplifier: Boolean, ifGainDb: Int): Int =
+            (attenuationDb.coerceIn(0, 30) and 0xFF) or
+                ((if (amplifier) 1 else 0) shl 8) or
+                ((ifGainDb.coerceIn(0, 30) and 0xFF) shl 16)
+    }
+}
+
+data class KtosUsb2SubStatus(
+    val version: Int,
+    val mode: KtosUsb2Mode,
+    val modeFlags: Int,
+    val activeMask: Int,
+    val allowedMask: Int,
+    val bwLevel: KtosUsb2BwLevel,
+    val bwFlags: Int,
+    val wireBudgetBps: Int,
+    val totalWireBps: Int,
+    val estimatedBps: Int,
+    val conflictRejects: Int,
+    val lastError: Int,
+    val telemFramesSent: Long,
+    val telemDropped: Long
+) {
+    val uiLocked: Boolean get() = (modeFlags and KtosUsb2Protocol.MODE_FLAG_UI_LOCKED) != 0
+    val fullscreen: Boolean get() = (modeFlags and KtosUsb2Protocol.MODE_FLAG_FULLSCREEN) != 0
+    val localEscaped: Boolean get() = (modeFlags and KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED) != 0
+    val bwWarning: Boolean get() = (modeFlags and KtosUsb2Protocol.MODE_FLAG_BW_WARNING) != 0
+    val bwCritical: Boolean get() = (modeFlags and KtosUsb2Protocol.MODE_FLAG_BW_CRITICAL) != 0
+
+    fun isSubscribed(stream: KtosUsb2Stream): Boolean = (activeMask and stream.bit) != 0
+    fun isAllowed(stream: KtosUsb2Stream): Boolean = (allowedMask and stream.bit) != 0
+}
+
+data class KtosUsb2BwStatus(
+    val version: Int,
+    val level: KtosUsb2BwLevel,
+    val warnFlags: Int,
+    val utilPct: Int,
+    val wireBudgetBps: Int,
+    val totalWireBps: Int,
+    val estimatedBps: Int,
+    val iqWireBps: Int,
+    val screenWireBps: Int,
+    val telemWireBps: Int,
+    val warnSeq: Long,
+    val activeMask: Int,
+    val iqDropped: Long,
+    val screenDropped: Long,
+    val telemDropped: Long,
+    val backpressureEvents: Long,
+    val warnEventsEmitted: Long
+) {
+    val isWarning: Boolean get() = level == KtosUsb2BwLevel.WARN || level == KtosUsb2BwLevel.CRITICAL
+    val isCritical: Boolean get() = level == KtosUsb2BwLevel.CRITICAL
+}
+
+data class KtosBaroSample(
+    val validMask: Int,
+    val pressurePa: Int,
+    val altitudeCm: Int,
+    val envTempMc: Int,
+    val cpuTempMc: Int,
+    val rficTempMc: Int,
+    val rfBoardMc: Int,
+    val ageMs: Long,
+    val sampledUs: Long
+) {
+    val hasBaro: Boolean get() = (validMask and (1 shl 0)) != 0
+    val hasCpuTemp: Boolean get() = (validMask and (1 shl 1)) != 0
+    val hasRficTemp: Boolean get() = (validMask and (1 shl 2)) != 0
+    val hasRfBoardTemp: Boolean get() = (validMask and (1 shl 3)) != 0
+    val pressureHpa: Double get() = pressurePa / 100.0
+    val altitudeM: Double get() = altitudeCm / 100.0
+    val envTempC: Double get() = envTempMc / 1000.0
+    val cpuTempC: Double get() = cpuTempMc / 1000.0
+    val rficTempC: Double get() = rficTempMc / 1000.0
+    val rfBoardTempC: Double get() = rfBoardMc / 1000.0
+}
+
+data class KtosAttitudeSample(
+    val flags: Int,
+    val imuAgeMs: Long,
+    val magAgeMs: Long,
+    val pitchMdeg: Int,
+    val rollMdeg: Int,
+    val yawMdeg: Int,
+    val headingMdeg: Int,
+    val accelMg: IntArray,
+    val gyroMdps: IntArray,
+    val magNut: IntArray
+) {
+    val imuPresent: Boolean get() = (flags and (1 shl 0)) != 0
+    val magPresent: Boolean get() = (flags and (1 shl 1)) != 0
+    val tiltValid: Boolean get() = (flags and (1 shl 5)) != 0
+    val headingValid: Boolean get() = (flags and (1 shl 6)) != 0
+    val magWarning: Boolean get() = (flags and (1 shl 7)) != 0
+    val pitchDeg: Double get() = pitchMdeg / 1000.0
+    val rollDeg: Double get() = rollMdeg / 1000.0
+    val yawDeg: Double get() = yawMdeg / 1000.0
+    val headingDeg: Double get() = headingMdeg / 1000.0
+}
+
+data class KtosGpsSample(
+    val supported: Boolean,
+    val enabled: Boolean,
+    val active: Boolean,
+    val pausedReason: Int,
+    val fixMode: Int,
+    val satellites: Int,
+    val flags: Int,
+    val rawStatus: Int,
+    val latE7: Int,
+    val lonE7: Int,
+    val altCm: Int,
+    val speedCms: Long,
+    val utcSeconds: Long,
+    val updates: Long,
+    val year: Int,
+    val month: Int,
+    val day: Int,
+    val hour: Int,
+    val minute: Int,
+    val second: Int
+) {
+    val hasPosition: Boolean get() = (flags and (1 shl 0)) != 0
+    val hasTime: Boolean get() = (flags and (1 shl 1)) != 0
+    val hasAltitude: Boolean get() = (flags and (1 shl 2)) != 0
+    val hasSpeed: Boolean get() = (flags and (1 shl 3)) != 0
+    val latitudeDeg: Double get() = latE7 / 1e7
+    val longitudeDeg: Double get() = lonE7 / 1e7
+    val altitudeM: Double get() = altCm / 100.0
+    val speedMps: Double get() = speedCms / 100.0
+}
+
+data class KtosPowerSample(
+    val batteryValid: Boolean,
+    val batteryPct: Int,
+    val externalPower: Boolean,
+    val powerLevel: Int,
+    val batteryMv: Int,
+    val dcMv: Int,
+    val usbMv: Int,
+    val cpuUtilPctX10: Int,
+    val cpuFreqKhz: Long,
+    val onlineCores: Int,
+    val statusFlags: Int
+) {
+    val cpuUtilPct: Double get() = cpuUtilPctX10 / 10.0
+}
+
+data class KtosSpectrumSample(
+    val startFreqHz: Long,
+    val stopFreqHz: Long,
+    val centerFreqHz: Long,
+    val spanHz: Long,
+    val rbwHz: Long,
+    val sweepSeq: Long,
+    val binCount: Int,
+    val rxPort: Int,
+    val flags: Int,
+    val peakDbmX100: Int,
+    val noiseDbmX100: Int,
+    val peakBin: Int,
+    val levelsDbmX100: ShortArray
+) {
+    val validRf: Boolean get() = (flags and (1 shl 0)) != 0
+    val overload: Boolean get() = (flags and (1 shl 1)) != 0
+    val iqDerived: Boolean get() = (flags and (1 shl 2)) != 0
+    val peakDbm: Double get() = peakDbmX100 / 100.0
+    val noiseDbm: Double get() = noiseDbmX100 / 100.0
+
+    fun toSpectrumFrame(mode: Int = KtosMode.SPECTRUM.code): KtosSpectrumFrame {
+        val n = binCount.coerceAtMost(levelsDbmX100.size)
+        val freqs = DoubleArray(n)
+        val levels = FloatArray(n)
+        val span = (stopFreqHz - startFreqHz).toDouble()
+        val denom = if (n > 1) (n - 1).toDouble() else 1.0
+        for (i in 0 until n) {
+            freqs[i] = startFreqHz.toDouble() + span * (i / denom)
+            levels[i] = levelsDbmX100[i] / 100.0f
+        }
+        return KtosSpectrumFrame(
+            mode = mode,
+            frame = sweepSeq,
+            preview = false,
+            points = n,
+            unit = if (iqDerived) "dBFS" else "dBm",
+            frequenciesHz = freqs,
+            levelsDbm = levels
+        )
+    }
+}
+
+data class KtosReceiverSample(
+    val centerFreqHz: Long,
+    val demodFreqHz: Long,
+    val spanHz: Long,
+    val demodBwHz: Long,
+    val sampleRateHz: Long,
+    val demodMode: Int,
+    val rxPort: Int,
+    val attDb: Int,
+    val ampOn: Boolean,
+    val ifGainDb: Int,
+    val squelchOpen: Boolean,
+    val fieldValid: Boolean,
+    val flags: Int,
+    val fieldDbmX100: Int,
+    val rssiDbmX100: Int,
+    val frameCount: Long
+) {
+    val rxRunning: Boolean get() = (flags and (1 shl 0)) != 0
+    val stereoLocked: Boolean get() = (flags and (1 shl 1)) != 0
+    val overload: Boolean get() = (flags and (1 shl 2)) != 0
+    val iqDerived: Boolean get() = (flags and (1 shl 3)) != 0
+    val fieldDbm: Double get() = fieldDbmX100 / 100.0
+    val rssiDbm: Double get() = rssiDbmX100 / 100.0
+}
+
+data class KtosUsb2Event(
+    val eventType: KtosUsb2EventType,
+    val mode: KtosUsb2Mode,
+    val bwLevel: KtosUsb2BwLevel,
+    val warnFlags: Int,
+    val totalWireBps: Int,
+    val wireBudgetBps: Int,
+    val estimatedBps: Int,
+    val detailCode: Int,
+    val droppedTotal: Long,
+    val eventSeq: Long
+) {
+    val isLocalEscape: Boolean
+        get() = eventType == KtosUsb2EventType.MODE_CHANGED &&
+            (detailCode and KtosUsb2Protocol.MODE_FLAG_LOCAL_ESCAPED) != 0
+}
+
+data class KtosUsb2TelemFrame(
+    val seq: Long,
+    val timestampUs: Long,
+    val stream: KtosUsb2Stream,
+    val format: Int,
+    val flags: Int,
+    val payloadBytes: Int,
+    val droppedTotal: Long,
+    val detail: Int,
+    val seqGap: Long,
+    val wireBytes: Int,
+    val rawPayload: ByteArray,
+    val baro: KtosBaroSample? = null,
+    val attitude: KtosAttitudeSample? = null,
+    val gps: KtosGpsSample? = null,
+    val power: KtosPowerSample? = null,
+    val spectrum: KtosSpectrumSample? = null,
+    val receiver: KtosReceiverSample? = null,
+    val event: KtosUsb2Event? = null
+) {
+    val isDiscontinuity: Boolean get() = (flags and KtosUsb2Protocol.TELEM_FLAG_DISCONTINUITY) != 0
+    val isBwWarning: Boolean get() = (flags and KtosUsb2Protocol.TELEM_FLAG_BW_WARNING) != 0
+}
+
+data class KtosUsb2SubPollResult(
+    val version: Int,
+    val stream: KtosUsb2Stream,
+    val valid: Boolean,
+    val timestampUs: Long,
+    val payloadBytes: Int,
+    val rawPayload: ByteArray,
+    val baro: KtosBaroSample? = null,
+    val attitude: KtosAttitudeSample? = null,
+    val gps: KtosGpsSample? = null,
+    val power: KtosPowerSample? = null,
+    val spectrum: KtosSpectrumSample? = null,
+    val receiver: KtosReceiverSample? = null,
+    val event: KtosUsb2Event? = null
+)
+
+data class KtosDemodFrame(
+    val seq: Long,
+    val centerFreqHz: Long,
+    val sampleRateHz: Int,
+    val frameCount: Int,
+    val demodMode: Int,
+    val channels: Int,
+    val flags: Int,
+    val stereoBlendPct: Int,
+    val fieldDbmX10: Int,
+    val wireBytes: Int,
+    val seqGap: Long,
+    val pcm16: ShortArray
+) {
+    val isDiscontinuity: Boolean get() = (flags and KtosUsb2Protocol.FRAME_FLAG_DISCONTINUITY) != 0
+    val isSquelchOpen: Boolean get() = (flags and KtosUsb2Protocol.DEMOD_FLAG_SQUELCH_OPEN) != 0
+    val isStereoLocked: Boolean get() = (flags and KtosUsb2Protocol.DEMOD_FLAG_STEREO_LOCKED) != 0
+    val isMuted: Boolean get() = (flags and KtosUsb2Protocol.DEMOD_FLAG_MUTED) != 0
+    val isStereoActive: Boolean get() = (flags and KtosUsb2Protocol.DEMOD_FLAG_STEREO_ACTIVE) != 0
+}
+
+data class KtosUsb2TelemStats(
+    val frames: Long,
+    val seqGaps: Long,
+    val decodeErrors: Long,
+    val wireBytes: Long,
+    val lastTimestampUs: Long,
+    val perStreamCounts: LongArray
+)
+
 open class KtosException(val code: Int, message: String, cause: Throwable? = null) :
     Exception(message, cause)
 
 class KtosGateClosedException(
     message: String = "KC908 USB2 remote link is disabled. Enable it on the device under System -> Remote Mode -> FN3 USB2 Link."
 ) : KtosException(KtosUsb2Protocol.ERR_EACCES, message)
+
+class KtosModeConflictException(
+    message: String = "Operation not permitted in the current KC908 USB2 mode (-EPERM). Switch between Screen Mirror and Pure Data mode."
+) : KtosException(KtosUsb2Protocol.ERR_EPERM, message)
 
 class KtosRateLimitException(
     val requestedHz: Int,
