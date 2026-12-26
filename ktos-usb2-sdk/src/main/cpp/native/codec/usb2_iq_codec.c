@@ -14,11 +14,54 @@
 #define EBADMSG 74
 #endif
 
-#ifdef __ARM_NEON
+#if defined(KC_USB2_IQ_USE_A9_ASM) && defined(__arm__) && !defined(__ARMEB__) && \
+    !defined(KC_USB2_NO_ASM)
+#define KC_USB2_IQ_A9_ENABLED 1
+extern uint32_t kc_usb2_iq_analyze_block_a9(const int16_t *p, size_t n);
+extern size_t kc_usb2_iq_pack8_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
+extern size_t kc_usb2_iq_pack12_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
+extern size_t kc_usb2_iq_pack10_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
+extern size_t kc_usb2_iq_pack14_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
+extern size_t kc_usb2_iq_pack_gen_shift_a9(const int16_t *p, size_t n, int tz, int k,
+                                           uint8_t *out);
+extern uint32_t kc_usb2_crc32_slice4_a9(uint32_t crc, const uint8_t *p, size_t len,
+                                        const uint32_t *tables);
+#else
+#define KC_USB2_IQ_A9_ENABLED 0
+#endif
+
+#if defined(__ARM_NEON) && !KC_USB2_IQ_A9_ENABLED
 #include <arm_neon.h>
 #endif
 
 uint32_t kc_usb2_crc32(const void *data, size_t len) {
+#if KC_USB2_IQ_A9_ENABLED
+    static uint32_t tables[4][256];
+    static int ready = 0;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t c = i;
+            for (unsigned b = 0; b < 8u; b++)
+                c = (c & 1u) ? (UINT32_C(0xEDB88320) ^ (c >> 1)) : (c >> 1);
+            tables[0][i] = c;
+        }
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t c = tables[0][i];
+            for (unsigned s = 1; s < 4u; s++) {
+                c = (c >> 8) ^ tables[0][c & 0xFFu];
+                tables[s][i] = c;
+            }
+        }
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    if (!data && len)
+        return 0u;
+    if (!len)
+        return 0u;
+    uint32_t crc = kc_usb2_crc32_slice4_a9(UINT32_C(0xFFFFFFFF), (const uint8_t *)data, len,
+                                           &tables[0][0]);
+    return crc ^ UINT32_C(0xFFFFFFFF);
+#else
     static uint32_t table[256];
     static int ready = 0;
     if (!ready) {
@@ -37,6 +80,7 @@ uint32_t kc_usb2_crc32(const void *data, size_t len) {
     for (size_t i = 0; i < len; i++)
         crc = table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
     return crc ^ UINT32_C(0xFFFFFFFF);
+#endif
 }
 
 uint32_t kc_usb2_iq_max_rate_hz(uint32_t mode, uint32_t codec) {
@@ -116,6 +160,9 @@ size_t kc_usb2_iq_encode_bound(uint32_t codec, size_t n_iq) {
 }
 
 static size_t encode_pack12(const int16_t *in, size_t n_iq, uint8_t *out) {
+#if KC_USB2_IQ_A9_ENABLED
+    return kc_usb2_iq_pack12_shift_a9(in, n_iq * 2u, 4, out);
+#else
     size_t o = 0u;
     for (size_t i = 0; i < n_iq; i++) {
         uint32_t a = (uint32_t)(uint16_t)(in[2u * i] >> 4) & 0xFFFu;
@@ -125,6 +172,7 @@ static size_t encode_pack12(const int16_t *in, size_t n_iq, uint8_t *out) {
         out[o++] = (uint8_t)(b >> 4);
     }
     return o;
+#endif
 }
 
 static int decode_pack12(const uint8_t *src, size_t src_len, int16_t *dst, size_t n_iq) {
@@ -146,6 +194,11 @@ static int decode_pack12(const uint8_t *src, size_t src_len, int16_t *dst, size_
 static inline void analyze_block(const int16_t *p, size_t n, int *out_tz, int *out_k) {
     uint16_t sign_mask = 0u;
     uint16_t or_mask = 0u;
+#if KC_USB2_IQ_A9_ENABLED
+    uint32_t packed = kc_usb2_iq_analyze_block_a9(p, n);
+    sign_mask = (uint16_t)(packed & 0xFFFFu);
+    or_mask = (uint16_t)(packed >> 16);
+#else
     size_t i = 0u;
 #ifdef __ARM_NEON
     uint16x8_t vsign = vdupq_n_u16(0);
@@ -169,6 +222,7 @@ static inline void analyze_block(const int16_t *p, size_t n, int *out_tz, int *o
         sign_mask |= (uint16_t)(p[i] ^ (p[i] >> 15));
         or_mask |= u;
     }
+#endif
     if (or_mask == 0u) {
         *out_tz = 0;
         *out_k = 0;
@@ -201,6 +255,18 @@ static size_t pack_bits_shifted(const int16_t *p, size_t n, int tz, int k, uint8
         memcpy(out, p, n * 2u);
         return n * 2u;
     }
+#if KC_USB2_IQ_A9_ENABLED
+    if (k == 8)
+        return kc_usb2_iq_pack8_shift_a9(p, n, tz, out);
+    if (k == 12 && (n & 1u) == 0u)
+        return kc_usb2_iq_pack12_shift_a9(p, n, tz, out);
+    if (k == 10 && (n & 3u) == 0u)
+        return kc_usb2_iq_pack10_shift_a9(p, n, tz, out);
+    if (k == 14 && (n & 3u) == 0u)
+        return kc_usb2_iq_pack14_shift_a9(p, n, tz, out);
+    if (k < 16)
+        return kc_usb2_iq_pack_gen_shift_a9(p, n, tz, k, out);
+#endif
     int16_t shifted[KC_USB2_IQ_BP_BLOCK_SAMPLES * 2u];
     const int16_t *src = p;
     if (tz > 0) {
@@ -210,7 +276,7 @@ static size_t pack_bits_shifted(const int16_t *p, size_t n, int tz, int k, uint8
     }
     if (k == 8) {
         size_t i = 0u;
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && !KC_USB2_IQ_A9_ENABLED
         for (; i + 8u <= n; i += 8u)
             vst1_s8((int8_t *)(out + i), vmovn_s16(vld1q_s16(src + i)));
 #endif

@@ -17,7 +17,16 @@
 #define EOVERFLOW 75
 #endif
 
-#ifdef __ARM_NEON
+#if defined(KC_USB2_SCREEN_USE_A9_ASM) && defined(__arm__) && !defined(__ARMEB__) && \
+    !defined(KC_USB2_NO_ASM)
+#define KC_USB2_SCREEN_A9_ENABLED 1
+extern size_t kc_usb2_screen_rle16_encode_a9(const uint16_t *src, size_t pixel_count, uint8_t *dst,
+                                             size_t dst_cap);
+#else
+#define KC_USB2_SCREEN_A9_ENABLED 0
+#endif
+
+#if defined(__ARM_NEON) && !KC_USB2_SCREEN_A9_ENABLED
 #include <arm_neon.h>
 #endif
 
@@ -35,6 +44,9 @@ size_t kc_usb2_screen_rle16_max_bytes(size_t pixel_count) {
 
 size_t kc_usb2_screen_rle16_encode(const uint16_t *src, size_t pixel_count, uint8_t *dst,
                                    size_t dst_cap) {
+#if KC_USB2_SCREEN_A9_ENABLED
+    return kc_usb2_screen_rle16_encode_a9(src, pixel_count, dst, dst_cap);
+#else
     if (!pixel_count)
         return 0u;
     if (!src || !dst)
@@ -94,6 +106,7 @@ size_t kc_usb2_screen_rle16_encode(const uint16_t *src, size_t pixel_count, uint
         }
     }
     return out;
+#endif
 }
 
 size_t kc_usb2_screen_rle16_encode_rect(const uint16_t *fb, size_t stride_pixels, uint32_t x,
