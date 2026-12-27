@@ -14,24 +14,18 @@
 #define EBADMSG 74
 #endif
 
-#if defined(KC_USB2_IQ_USE_A9_ASM) && defined(__arm__) && !defined(__ARMEB__) && \
-    !defined(KC_USB2_NO_ASM)
+#if defined(__arm__) && !defined(__ARMEB__) && !defined(__ANDROID__)
 #define KC_USB2_IQ_A9_ENABLED 1
 extern uint32_t kc_usb2_iq_analyze_block_a9(const int16_t *p, size_t n);
 extern size_t kc_usb2_iq_pack8_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
 extern size_t kc_usb2_iq_pack12_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
 extern size_t kc_usb2_iq_pack10_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
 extern size_t kc_usb2_iq_pack14_shift_a9(const int16_t *p, size_t n, int tz, uint8_t *out);
-extern size_t kc_usb2_iq_pack_gen_shift_a9(const int16_t *p, size_t n, int tz, int k,
-                                           uint8_t *out);
+extern size_t kc_usb2_iq_pack_gen_shift_a9(const int16_t *p, size_t n, int tz, int k, uint8_t *out);
 extern uint32_t kc_usb2_crc32_slice4_a9(uint32_t crc, const uint8_t *p, size_t len,
                                         const uint32_t *tables);
 #else
 #define KC_USB2_IQ_A9_ENABLED 0
-#endif
-
-#if defined(__ARM_NEON) && !KC_USB2_IQ_A9_ENABLED
-#include <arm_neon.h>
 #endif
 
 uint32_t kc_usb2_crc32(const void *data, size_t len) {
@@ -58,8 +52,8 @@ uint32_t kc_usb2_crc32(const void *data, size_t len) {
         return 0u;
     if (!len)
         return 0u;
-    uint32_t crc = kc_usb2_crc32_slice4_a9(UINT32_C(0xFFFFFFFF), (const uint8_t *)data, len,
-                                           &tables[0][0]);
+    uint32_t crc =
+        kc_usb2_crc32_slice4_a9(UINT32_C(0xFFFFFFFF), (const uint8_t *)data, len, &tables[0][0]);
     return crc ^ UINT32_C(0xFFFFFFFF);
 #else
     static uint32_t table[256];
@@ -199,25 +193,7 @@ static inline void analyze_block(const int16_t *p, size_t n, int *out_tz, int *o
     sign_mask = (uint16_t)(packed & 0xFFFFu);
     or_mask = (uint16_t)(packed >> 16);
 #else
-    size_t i = 0u;
-#ifdef __ARM_NEON
-    uint16x8_t vsign = vdupq_n_u16(0);
-    uint16x8_t vor = vdupq_n_u16(0);
-    for (; i + 8u <= n; i += 8u) {
-        int16x8_t v = vld1q_s16(p + i);
-        int16x8_t s = vshrq_n_s16(v, 15);
-        vsign = vorrq_u16(vsign, vreinterpretq_u16_s16(veorq_s16(v, s)));
-        vor = vorrq_u16(vor, vreinterpretq_u16_s16(v));
-    }
-    uint16x4_t s4 = vorr_u16(vget_low_u16(vsign), vget_high_u16(vsign));
-    uint16x4_t o4 = vorr_u16(vget_low_u16(vor), vget_high_u16(vor));
-    uint16_t stmp[4], otmp[4];
-    vst1_u16(stmp, s4);
-    vst1_u16(otmp, o4);
-    sign_mask = (uint16_t)(stmp[0] | stmp[1] | stmp[2] | stmp[3]);
-    or_mask = (uint16_t)(otmp[0] | otmp[1] | otmp[2] | otmp[3]);
-#endif
-    for (; i < n; i++) {
+    for (size_t i = 0u; i < n; i++) {
         uint16_t u = (uint16_t)p[i];
         sign_mask |= (uint16_t)(p[i] ^ (p[i] >> 15));
         or_mask |= u;
@@ -264,9 +240,8 @@ static size_t pack_bits_shifted(const int16_t *p, size_t n, int tz, int k, uint8
         return kc_usb2_iq_pack10_shift_a9(p, n, tz, out);
     if (k == 14 && (n & 3u) == 0u)
         return kc_usb2_iq_pack14_shift_a9(p, n, tz, out);
-    if (k < 16)
-        return kc_usb2_iq_pack_gen_shift_a9(p, n, tz, k, out);
-#endif
+    return kc_usb2_iq_pack_gen_shift_a9(p, n, tz, k, out);
+#else
     int16_t shifted[KC_USB2_IQ_BP_BLOCK_SAMPLES * 2u];
     const int16_t *src = p;
     if (tz > 0) {
@@ -275,12 +250,7 @@ static size_t pack_bits_shifted(const int16_t *p, size_t n, int tz, int k, uint8
         src = shifted;
     }
     if (k == 8) {
-        size_t i = 0u;
-#if defined(__ARM_NEON) && !KC_USB2_IQ_A9_ENABLED
-        for (; i + 8u <= n; i += 8u)
-            vst1_s8((int8_t *)(out + i), vmovn_s16(vld1q_s16(src + i)));
-#endif
-        for (; i < n; i++)
+        for (size_t i = 0u; i < n; i++)
             out[i] = (uint8_t)src[i];
         return n;
     }
@@ -345,6 +315,7 @@ static size_t pack_bits_shifted(const int16_t *p, size_t n, int tz, int k, uint8
         cnt -= 8;
     }
     return pos;
+#endif
 }
 
 static size_t encode_block_bp(const int16_t *in, size_t n_iq, uint8_t *out) {
