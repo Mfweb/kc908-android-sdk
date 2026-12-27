@@ -17,17 +17,12 @@
 #define EOVERFLOW 75
 #endif
 
-#if defined(KC_USB2_SCREEN_USE_A9_ASM) && defined(__arm__) && !defined(__ARMEB__) && \
-    !defined(KC_USB2_NO_ASM)
+#if defined(__arm__) && !defined(__ARMEB__) && !defined(__ANDROID__)
 #define KC_USB2_SCREEN_A9_ENABLED 1
 extern size_t kc_usb2_screen_rle16_encode_a9(const uint16_t *src, size_t pixel_count, uint8_t *dst,
                                              size_t dst_cap);
 #else
 #define KC_USB2_SCREEN_A9_ENABLED 0
-#endif
-
-#if defined(__ARM_NEON) && !KC_USB2_SCREEN_A9_ENABLED
-#include <arm_neon.h>
 #endif
 
 #define RLE16_MAX_LITERAL 128u
@@ -58,17 +53,6 @@ size_t kc_usb2_screen_rle16_encode(const uint16_t *src, size_t pixel_count, uint
         uint16_t v = src[i];
         if (i + 1u < pixel_count && src[i + 1u] == v) {
             size_t run = 2u;
-#ifdef __ARM_NEON
-            uint16x8_t vdup = vdupq_n_u16(v);
-            while (i + run + 8u <= pixel_count && run + 8u <= RLE16_MAX_LONG_REPEAT) {
-                uint16x8_t chunk = vld1q_u16(src + i + run);
-                uint16x8_t eq = vceqq_u16(chunk, vdup);
-                uint64x2_t eq64 = vreinterpretq_u64_u16(eq);
-                if ((vgetq_lane_u64(eq64, 0) & vgetq_lane_u64(eq64, 1)) != UINT64_MAX)
-                    break;
-                run += 8u;
-            }
-#endif
             while (i + run < pixel_count && run < RLE16_MAX_LONG_REPEAT && src[i + run] == v)
                 run++;
             if (run <= RLE16_MAX_SHORT_REPEAT) {
